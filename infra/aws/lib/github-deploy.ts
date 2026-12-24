@@ -97,11 +97,6 @@ export class GithubDeploy extends Construct {
           actions: ['ssm:SendCommand'],
           resources: [props.hostInstanceArn, `arn:aws:ssm:${stack.region}::document/AWS-RunShellScript`],
         }),
-        new iam.PolicyStatement({
-          sid: 'KeepHostDiskOnTermination',
-          actions: ['ec2:ModifyInstanceAttribute'],
-          resources: [props.hostInstanceArn],
-        }),
       );
     }
     statements.forEach((s) => role.addToPolicy(s));
