@@ -1,4 +1,4 @@
-import { CfnOutput, Duration, RemovalPolicy, SecretValue, Stack, type StackProps, Tags } from 'aws-cdk-lib';
+import { CfnOutput, CliCredentialsStackSynthesizer, Duration, RemovalPolicy, SecretValue, Stack, type StackProps, Tags } from 'aws-cdk-lib';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
@@ -34,7 +34,10 @@ const MAX_SPEC_BYTES = 4096;
  */
 export class ProjectStack extends Stack {
   constructor(scope: Construct, id: string, props: ProjectStackProps) {
-    super(scope, id, props);
+    // Deployed by the apply CodeBuild project with its own credentials and the restricted
+    // CloudFormation execution role (--role-arn), not through the CDK bootstrap roles,
+    // whose execution role is an administrator. The stack has no assets to publish.
+    super(scope, id, { synthesizer: new CliCredentialsStackSynthesizer(), ...props });
     const { stage, project, spec } = props;
     if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(project)) throw new Error(`invalid project name: ${project}`);
 

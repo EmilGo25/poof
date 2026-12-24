@@ -19,8 +19,8 @@ pin_deploy_value host-ami "$ROOT/infra/aws/.host-ami.$STAGE" \
 pin_deploy_value factory-image-tag "$ROOT/infra/aws/.factory-image-tag.$STAGE" ''
 
 if [ -z "${SKIP_INFRA:-}" ]; then
-  echo "› cdk deploy PoofCore-$STAGE"
-  (cd "$ROOT/infra/aws" && npx cdk deploy "PoofCore-$STAGE" $(cdk_profile) -c stage="$STAGE" \
+  echo "› cdk deploy PoofProjects-$STAGE PoofCore-$STAGE"
+  (cd "$ROOT/infra/aws" && npx cdk deploy "PoofProjects-$STAGE" "PoofCore-$STAGE" $(cdk_profile) -c stage="$STAGE" \
     --require-approval never --outputs-file "$ROOT/infra/aws/outputs.$STAGE.json")
 fi
 
@@ -32,17 +32,23 @@ DOMAIN="$(aws ssm get-parameter --name "$PARAMS/domain" --query Parameter.Value 
 # The root disk holds the database and must survive termination. Applied once by the owner (the
 # deploy role isn't granted it: it's authorized against the volume, whose id CDK doesn't know, and
 # it persists on the instance). CI only checks it, and warns without failing.
-KEEP_DISK="$(aws ec2 describe-instances --instance-ids "$INSTANCE" \
-  --query 'Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName==`/dev/xvda`].Ebs.DeleteOnTermination | [0]' --output text)"
-if [ "$KEEP_DISK" != "False" ]; then
-  if [ -z "${CI:-}" ]; then
-    aws ec2 modify-instance-attribute --instance-id "$INSTANCE" \
-      --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"DeleteOnTermination":false}}]'
-    echo "› host disk now survives termination"
-  else
-    echo "::warning::The host disk is still deleted on termination. Run scripts/deploy-host.sh once from the owner's machine (or the command in docs/HOSTING.md)."
+# The projects host (D37) holds project databases, so the same applies to it.
+PROJECTS_INSTANCE="$(aws ec2 describe-instances --filters "Name=tag:aws:cloudformation:stack-name,Values=PoofProjects-$STAGE" \
+  "Name=instance-state-name,Values=pending,running" --query 'Reservations[0].Instances[0].InstanceId' --output text)"
+for host in "$INSTANCE" "$PROJECTS_INSTANCE"; do
+  [ -n "$host" ] && [ "$host" != None ] || continue
+  KEEP_DISK="$(aws ec2 describe-instances --instance-ids "$host" \
+    --query 'Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName==`/dev/xvda`].Ebs.DeleteOnTermination | [0]' --output text)"
+  if [ "$KEEP_DISK" != "False" ]; then
+    if [ -z "${CI:-}" ]; then
+      aws ec2 modify-instance-attribute --instance-id "$host" \
+        --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"DeleteOnTermination":false}}]'
+      echo "› $host disk now survives termination"
+    else
+      echo "::warning::The disk of $host is still deleted on termination. Run scripts/deploy-host.sh once from the owner's machine (or the command in docs/HOSTING.md)."
+    fi
   fi
-fi
+done
 
 # Owner identity + GitHub App credentials: copied from the owner's machine when run there
 # (CI skips this; the values are already in AWS). Nothing is printed.

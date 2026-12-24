@@ -1,0 +1,154 @@
+import { App } from 'aws-cdk-lib';
+import { Match, Template } from 'aws-cdk-lib/assertions';
+import { describe, expect, it } from 'vitest';
+import { PoofCoreStack } from '../lib/poof-core-stack.js';
+import { PoofProjectsStack } from '../lib/projects-platform.js';
+
+const env = { account: '111111111111', region: 'eu-north-1' };
+const t = Template.fromStack(new PoofProjectsStack(new App(), 'Projects', { stage: 'dev', poofRepo: 'owner/poof', env }));
+const json = t.toJSON();
+const policies = (pred: (logicalId: string, r: any) => boolean) =>
+  Object.entries(json.Resources)
+    .filter(([id, r]: [string, any]) => (r.Type === 'AWS::IAM::Policy' || r.Type === 'AWS::IAM::ManagedPolicy') && pred(id, r))
+    .flatMap(([, r]: [string, any]) => r.Properties.PolicyDocument.Statement);
+const roleStatements = (prefix: string) => policies((id) => id.startsWith(prefix));
+const flat = (x: unknown) => JSON.stringify(x);
+
+describe('projects host', () => {
+  it('accepts HTTP only from CloudFront, no SSH', () => {
+    t.resourceCountIs('AWS::EC2::SecurityGroupIngress', 1);
+    t.hasResourceProperties('AWS::EC2::SecurityGroupIngress', { FromPort: 80, ToPort: 80, SourcePrefixListId: Match.anyValue() });
+    expect(flat(t.findResources('AWS::EC2::SecurityGroup'))).not.toContain('"FromPort":22');
+  });
+
+  it('keeps containers away from the instance role (IMDSv2, hop limit 1) and protects termination', () => {
+    t.hasResourceProperties('AWS::EC2::Instance', {
+      DisableApiTermination: true,
+      MetadataOptions: { HttpTokens: 'required', HttpEndpoint: 'enabled', HttpPutResponseHopLimit: 1 },
+      InstanceType: 't4g.small',
+    });
+  });
+
+  it('can pull project images and read project config, and nothing of Poof itself', () => {
+    const s = flat(roleStatements('HostRoleDefaultPolicy'));
+    expect(s).toContain('repository/poof-proj-dev-*');
+    expect(s).toContain('secret:poof-projects/dev/*');
+    expect(s).toContain('parameter/poof-projects/dev/*');
+    expect(s).not.toMatch(/secret:poof\/dev\//);
+    expect(s).not.toContain('ecr:PutImage');
+    expect(s).not.toContain('codebuild');
+  });
+
+  it('runs Caddy, heal and backup units through the bundle wrapper', () => {
+    const userData = flat(json.Resources[Object.keys(json.Resources).find((k) => json.Resources[k].Type === 'AWS::EC2::Instance')!].Properties.UserData);
+    for (const unit of ['poof-projects.service', 'poof-projects-heal.timer', 'poof-projects-backup.timer']) expect(userData).toContain(unit);
+    expect(userData).toContain('up|release|heal|backup|status');
+  });
+});
+
+describe('builds', () => {
+  it('is an ARM, privileged (docker) build with a 30-minute limit', () => {
+    t.hasResourceProperties('AWS::CodeBuild::Project', {
+      Name: 'poof-projects-build-dev',
+      Environment: Match.objectLike({ Type: 'ARM_CONTAINER', PrivilegedMode: true }),
+      TimeoutInMinutes: 30,
+    });
+  });
+
+  it('blocks builds from the credentials and metadata endpoints', () => {
+    const p = Object.values(t.findResources('AWS::CodeBuild::Project', { Properties: { Name: 'poof-projects-build-dev' } }))[0] as any;
+    expect(p.Properties.Source.BuildSpec).toContain('iptables -I DOCKER-USER -d 169.254.170.2 -j DROP');
+  });
+
+  it('can push only to project repositories, with no secrets or CloudFormation', () => {
+    const s = flat(roleStatements('BuildRoleDefaultPolicy'));
+    expect(s).toContain('ecr:PutImage');
+    expect(s).toContain('repository/poof-proj-dev-*');
+    expect(s).not.toContain('secretsmanager');
+    expect(s).not.toContain('cloudformation');
+    expect(s).not.toContain('iam:PassRole');
+  });
+});
+
+describe('applying project stacks', () => {
+  it('uses a CloudFormation role with no IAM and only the catalog resource types', () => {
+    const s = roleStatements('CfnExecRoleDefaultPolicy');
+    const actions = s.flatMap((x: any) => [x.Action].flat()).filter(Boolean);
+    expect(actions.some((a: string) => a.startsWith('iam:'))).toBe(false);
+    expect(new Set(actions.map((a: string) => a.split(':')[0]))).toEqual(new Set(['ecr', 'secretsmanager', 'ssm', 'cloudfront']));
+  });
+
+  it('lets that role change only distributions the project stacks made', () => {
+    const manage = roleStatements('CfnExecRoleDefaultPolicy').find((x: any) => x.Sid === 'ManageProjectDistributions');
+    expect(manage.Condition).toEqual({ StringEquals: { 'aws:ResourceTag/poof:managed-by': 'poof-projects' } });
+  });
+
+  it('keeps the platform secret and params read-only for project stacks', () => {
+    const deny = roleStatements('CfnExecRoleDefaultPolicy').find((x: any) => x.Sid === 'PlatformReadOnly');
+    expect(deny.Effect).toBe('Deny');
+    expect(flat(deny.Resource)).toContain('poof-projects/dev/platform/*');
+  });
+
+  it('lets the apply build pass only that role, and touch only project stacks', () => {
+    const s = roleStatements('ApplyRoleDefaultPolicy');
+    const pass = s.find((x: any) => x.Sid === 'PassCfnRole');
+    expect(pass.Condition).toEqual({ StringEquals: { 'iam:PassedToService': 'cloudformation.amazonaws.com' } });
+    expect(flat(s.find((x: any) => x.Sid === 'ProjectStacks').Resource)).toContain('stack/PoofProject-dev-*/*');
+    t.hasResourceProperties('AWS::CodeBuild::Project', {
+      Name: 'poof-projects-apply-dev',
+      Environment: Match.objectLike({ Type: 'ARM_CONTAINER', PrivilegedMode: false }),
+    });
+  });
+
+  it('checks out Poof at a full commit and validates its inputs', () => {
+    const p = Object.values(t.findResources('AWS::CodeBuild::Project', { Properties: { Name: 'poof-projects-apply-dev' } }))[0] as any;
+    const spec = p.Properties.Source.BuildSpec;
+    expect(spec).toContain('^(diff|deploy|destroy)$');
+    expect(spec).toContain('^[0-9a-f]{40}$');
+    expect(spec).toContain('--role-arn');
+  });
+});
+
+describe("Poof's control policy", () => {
+  const s = policies((_, r) => r.Properties.ManagedPolicyName === 'poof-projects-control-dev');
+
+  it('runs builds, releases to the host and sets project secrets', () => {
+    const sids = s.map((x: any) => x.Sid);
+    expect(sids).toEqual(expect.arrayContaining(['RunBuilds', 'ReleaseToHost', 'SetProjectSecrets', 'UploadSourcesAndSpecs']));
+    expect(flat(s.find((x: any) => x.Sid === 'ReleaseToHost').Resource)).toContain('document/AWS-RunShellScript');
+  });
+
+  it("can't change the platform or create infrastructure itself", () => {
+    expect(s.find((x: any) => x.Sid === 'PlatformReadOnly').Effect).toBe('Deny');
+    const actions = flat(s.filter((x: any) => x.Effect !== 'Deny').map((x: any) => x.Action));
+    expect(actions).not.toMatch(/cloudformation:(Create|Update|Delete|ExecuteChangeSet)|iam:|cloudfront:/);
+  });
+});
+
+describe('alarms and parameters', () => {
+  it('reboots or recovers the host and checks released project sites', () => {
+    for (const name of ['poof-dev-projects-host-instance-check', 'poof-dev-projects-host-system-check', 'poof-dev-project-site-down']) {
+      t.hasResourceProperties('AWS::CloudWatch::Alarm', { AlarmName: name });
+    }
+    t.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'poof-dev-project-site-down',
+      TreatMissingData: 'breaching',
+      AlarmActions: [Match.stringLikeRegexp(':poof-alerts-dev$')],
+    });
+  });
+
+  it('publishes what project stacks, the host and Poof read', () => {
+    for (const p of ['origin-domain', 'bundle', 'registry', 'artifacts-bucket', 'backups-bucket', 'host-instance-id']) {
+      t.hasResourceProperties('AWS::SSM::Parameter', { Name: `/poof-projects/dev/platform/${p}` });
+    }
+    t.hasResourceProperties('AWS::SecretsManager::Secret', { Name: 'poof-projects/dev/platform/origin-secret' });
+  });
+});
+
+describe('core stack with projects', () => {
+  it("attaches the control policy to Poof's host role", () => {
+    const core = Template.fromStack(new PoofCoreStack(new App(), 'Core', { stage: 'dev', host: {}, projects: true, env }));
+    const roles = Object.values(core.findResources('AWS::IAM::Role')) as any[];
+    expect(flat(roles.map((r) => r.Properties.ManagedPolicyArns))).toContain('policy/poof-projects-control-dev');
+  });
+});

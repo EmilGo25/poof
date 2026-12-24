@@ -12,9 +12,19 @@ export const projectSecretPrefix = (stage: string, project: string) => `poof-pro
 /** SSM: `/poof-projects/<stage>/<project>/...` */
 export const projectParamPrefix = (stage: string, project: string) => `/poof-projects/${stage}/${project}`;
 
-/** Written by the projects platform stack. */
-export const platformOriginDomainParam = (stage: string) => `/poof-projects/${stage}/platform/origin-domain`;
+/** Written by the projects platform stack (infra/aws/lib/projects-platform.ts). */
+export const platformParamPrefix = (stage: string) => `/poof-projects/${stage}/platform`;
+export const platformOriginDomainParam = (stage: string) => `${platformParamPrefix(stage)}/origin-domain`;
 export const platformOriginSecretName = (stage: string) => `poof-projects/${stage}/platform/origin-secret`;
+export const platformStackName = (stage: string) => `PoofProjects-${stage}`;
+export const buildProjectName = (stage: string) => `poof-projects-build-${stage}`;
+export const applyProjectName = (stage: string) => `poof-projects-apply-${stage}`;
+export const cfnExecRoleName = (stage: string) => `poof-projects-cfn-${stage}`;
+/** Managed policy with everything Poof's own API may do on the projects platform. */
+export const controlPolicyName = (stage: string) => `poof-projects-control-${stage}`;
+/** Written by Poof after each release; the project site check only probes released environments. */
+export const releaseParam = (stage: string, project: string, env: string) =>
+  `${projectParamPrefix(stage, project)}/${env}/release`;
 /** Tag that ties every resource (and its cost) to one project. */
 export const PROJECT_TAG = 'poof:project';
 /** CloudFront tells the host's Caddy which project and environment a request is for. */

@@ -5,6 +5,7 @@ import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import type { Construct } from 'constructs';
+import { controlPolicyName } from '../../projects/lib/names.js';
 import { GithubDeploy } from './github-deploy.js';
 import { PoofHost } from './host.js';
 import { PoofMonitoring } from './monitoring.js';
@@ -18,6 +19,8 @@ export interface PoofCoreStackProps extends StackProps {
   host?: { amiId?: string };
   /** GitHub Actions deploy role (D35); omitted in tests that don't need it. */
   githubDeploy?: { repo: string; branch: string; ownerId: string; repoId: string };
+  /** The projects platform stack (D37) exists: attach its control policy to Poof's host role. */
+  projects?: boolean;
 }
 
 /**
@@ -211,6 +214,11 @@ export class PoofCoreStack extends Stack {
         }),
       ];
       for (const st of statements) principal.grantPrincipal.addToPrincipalPolicy(st);
+      // Publish (D37): run project builds and applies, release to the projects host, set project
+      // secrets. Defined in the projects stack (it knows the resources); attached here by name.
+      if (props.projects && principal instanceof iam.Role) {
+        principal.addManagedPolicy(iam.ManagedPolicy.fromManagedPolicyName(this, 'ProjectsControl', controlPolicyName(stage)));
+      }
     };
 
     let host: PoofHost | undefined;

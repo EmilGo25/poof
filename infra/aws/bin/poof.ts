@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { App } from 'aws-cdk-lib';
 import { existsSync, readFileSync } from 'node:fs';
+import { platformStackName } from '../../projects/lib/names.js';
 import { PoofCoreStack } from '../lib/poof-core-stack.js';
+import { PoofProjectsStack } from '../lib/projects-platform.js';
 
 const app = new App();
 const stage = (app.node.tryGetContext('stage') ?? 'dev') as 'dev' | 'prod';
@@ -26,11 +28,22 @@ if (!ownerId || !repoId) {
 const githubDeploy = { repo: app.node.tryGetContext('githubRepo') ?? 'EmilGo25/poof', branch: 'main', ownerId, repoId };
 
 // All Regional resources live in the AWS project's Region (D22); other Regions are denied by SCP.
-new PoofCoreStack(app, `PoofCore-${stage}`, {
+const env = { account: process.env.POOF_AWS_ACCOUNT ?? process.env.CDK_DEFAULT_ACCOUNT, region: 'eu-north-1' };
+
+// The platform under published projects (D37): on with the host, unless -c projects=false.
+const projects =
+  host && app.node.tryGetContext('projects') !== 'false'
+    ? new PoofProjectsStack(app, platformStackName(stage), { stage, amiId: host.amiId, poofRepo: githubDeploy.repo, env })
+    : undefined;
+
+const core = new PoofCoreStack(app, `PoofCore-${stage}`, {
   stage,
   factoryImageTag,
   host,
   githubDeploy,
-  env: { account: process.env.POOF_AWS_ACCOUNT ?? process.env.CDK_DEFAULT_ACCOUNT, region: 'eu-north-1' },
+  projects: Boolean(projects),
+  env,
   terminationProtection: stage === 'prod',
 });
+// The core stack attaches the projects control policy to Poof's host role by name.
+if (projects) core.addStackDependency(projects);
