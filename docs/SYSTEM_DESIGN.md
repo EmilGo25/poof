@@ -287,6 +287,7 @@ deploy:
       memory: 512                   # MiB, container limit on the shared host
       env: { NODE_ENV: production }
       secrets: [ANTHROPIC_API_KEY]  # names only; the owner fills the values in Poof
+      migrate: npx prisma migrate deploy   # optional; run by Poof before the swap
   postgres: { version: 17 }         # optional
   integrations:                     # optional, v2
     github_app: { login: true, permissions: { contents: read } }
@@ -316,14 +317,14 @@ deploy:
 
 **Run states.** Publish is a new run kind in the existing orchestrator (§4.1), not a new system.
 
-* First publish: `checking_repo_access → analyzing → proposal_open → awaiting_approval → merging → building → applying → [integrations] → releasing_qa → testing_qa → awaiting_promotion → releasing_prod → verifying_prod → live` or `failed`. `[integrations]` (v2) runs only when the spec has any, and waits for the owner.
-* Later merges: `building → releasing_qa → testing_qa → awaiting_promotion → releasing_prod → verifying_prod`. `testing_qa` runs the project's `factory.e2e` command against the QA address (the smoke crawl until bootstrap adds tests, §4.4). Promotion is an owner approval; auto-promote on green QA can be a per-project setting later (D30). A merge that changes the `deploy:` spec goes back through `previewing → awaiting_approval` before `applying`.
+* First publish: `checking_repo_access → analyzing → proposal_open → awaiting_approval → merging → building → applying → [integrations] → [migrating_qa] → releasing_qa → testing_qa → awaiting_promotion → [backing_up_prod → migrating_prod] → releasing_prod → verifying_prod → live` or `failed`. Bracketed states run only when the spec needs them. `[integrations]` (v2) runs only when the spec has any, and waits for the owner.
+* Later merges: `building → [migrating_qa] → releasing_qa → testing_qa → awaiting_promotion → [backing_up_prod → migrating_prod] → releasing_prod → verifying_prod`. `testing_qa` runs the project's `factory.e2e` command against the QA address (the smoke crawl until bootstrap adds tests, §4.4). Promotion is an owner approval; auto-promote on green QA can be a per-project setting later (D30). A merge that changes the `deploy:` spec goes back through `previewing → awaiting_approval` before `applying`.
 * Rollback re-releases the previous image tag to prod. QA can be reset to prod's release. A database migration that breaks rollback remains a known limitation, as with LocalTarget.
 * `AwsTarget` implements the `DeployTarget` interface (§4.3) for all of this.
 
 **Publish UI.** A dedicated page per project, `/projects/<name>/publish`, shows the whole path from repo to live address. It reads the same run events the factory already streams over SSE (`packages/events`), so it updates live.
 
-* **Pipeline view:** the stages in order (Repo access, Analyze, Proposal PR, Approval, Build, Apply, Integrations, Release QA, Test QA, Promote, Release prod, Verify, Live), each with its state (waiting, running, passed, failed, skipped), start time and duration. A failed stage shows its error and a link to the full log. Test QA shows the e2e results per test, with screenshots and traces for failures.
+* **Pipeline view:** the stages in order (Repo access, Analyze, Proposal PR, Approval, Build, Apply, Integrations, Migrate QA, Release QA, Test QA, Promote, Back up and migrate prod, Release prod, Verify, Live), each with its state (waiting, running, passed, failed, skipped), start time and duration. A failed stage shows its error and a link to the full log. Test QA shows the e2e results per test, with screenshots and traces for failures.
 * **Stage details:** expanding a stage shows its log stream (agent transcript for Analyze, CodeBuild log for Build, CloudFormation events for Apply, release and health-check output for Release and Verify).
 * **Promote panel:** at the Promote stage, the QA address to try, the QA test results and the commits since prod, with **Promote to prod**.
 * **Approval panel:** at the approval stage, the PR link, the proposed spec, the `cdk diff`, the cost estimate and the secrets to fill, with **Approve** and **Reject**. Approving here is the same approval as anywhere else in Poof.
@@ -339,7 +340,7 @@ deploy:
 |---|---|---|
 | Agent runs (analyze, later diagnose) | AgentCore Runtime (existing) | New prompts in the same worker |
 | Image builds | CodeBuild, ARM | Runs untrusted repo code (Dockerfile `RUN`), so its role can only push to that project's ECR repository. No secrets, no other AWS access |
-| Applying stacks | CloudFormation through CDK, one stack per project | Uses a dedicated CloudFormation execution role with a permissions boundary that allows only the catalog's resource types, tagged or named for that project. Not the bootstrap's default admin execution role |
+| Applying stacks | CloudFormation through CDK, one stack per project, run by the `poof-projects-apply` CodeBuild project | Uses a dedicated CloudFormation execution role with a permissions boundary that allows only the catalog's resource types, tagged or named for that project. Not the bootstrap's default admin execution role |
 | Running apps | EC2 projects host (t4g.small) | Separate from Poof's host. Its role can pull only the project ECR repositories, read only the projects' parameters and secrets, and write only to the projects backup bucket. No access to Poof's secrets |
 | Public address | CloudFront per project | No domain yet. Each distribution sends a project header and a shared origin secret; Caddy routes by the header and refuses requests without the secret. Subdomains can replace this later |
 | Monitoring | CloudWatch, the D36 site-check Lambda (one check per project URL), the existing alerts topic | |
@@ -360,9 +361,9 @@ deploy:
 
 **Pilot: form-filler.** One Next.js service, no database, one secret (`ANTHROPIC_API_KEY`). The proposal PR adds a Dockerfile, a health route, `next start` on the container port, and the `deploy:` section. Done when QA and prod are live at their own CloudFront addresses, a merge reaches QA and passes its tests, promotion updates prod, a rollback works, and its site check reports to the alerts topic.
 
-**Open questions.**
-1. Where Poof's control plane runs `cdk synth` and `cdk deploy`: a second CodeBuild project that checks out Poof's repo at the deployed commit (preferred: keeps CDK and Docker off the Poof host), or the API container.
-2. Database migrations on release: run the image's migrate command before swapping, as Poof does for itself, or declare it in the spec.
+**Decided (owner, 2026-12-25).**
+1. **Stacks are applied by a CodeBuild project, not by Poof's server.** A second CodeBuild project (`poof-projects-apply`) checks out Poof's repo at the deployed commit and runs `cdk diff` (for the approval screen) and `cdk deploy` for one project's stack. Only its role may pass the restricted CloudFormation execution role; Poof's instance role can only start that build and read its logs and status. Reasons: the power to create infrastructure stays off the server that holds the Claude token and GitHub credentials, a crashed or slow deploy can't affect Poof, and CDK doesn't compete for memory on the 2 GiB host. Cost: 30 to 60 seconds of start-up per run and a few build minutes.
+2. **Migrations are their own stage, run by Poof before the swap.** The spec names the command (`migrate:` on the service, e.g. `npx prisma migrate deploy`). Poof runs it in a one-off container from the new image, on that environment's network and env file, before replacing the running container, so a failure leaves the old version serving. Before every prod migration Poof takes a `pg_dump` to the projects backup bucket, kept 30 days, so a bad migration can be undone. No `migrate:` means no stage. The agent shouldn't also migrate in the image's start command.
 
 ## 5. Chat over projects (R2): LangGraph orchestrator
 
