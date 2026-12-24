@@ -55,6 +55,21 @@ https://<HostUrl domain>/api/auth/github/callback
 
 Keep the localhost callback so local development still works.
 
+## Alarms and self-healing (D36)
+
+Alerts go to the SNS topic `poof-alerts-<stage>`. Subscribe once: `scripts/subscribe-alerts.sh you@example.com`, then click the link in AWS's confirmation email.
+
+| Alarm | Fires when | Automatic action |
+|---|---|---|
+| `poof-<stage>-site-down` | `/api/health` through CloudFront fails twice in a row (checked every 5 min), or the check stops reporting | — |
+| `poof-<stage>-host-instance-check` | The OS stops responding for 3 minutes | Reboot |
+| `poof-<stage>-host-system-check` | AWS hardware fails for 2 minutes | Recover onto healthy hardware (same disk, IP and ID) |
+| `poof-<stage>-factory-{systemerrors,errors,throttles}` | The factory runtime reports any in 5 minutes | — |
+
+You get a second email when an alarm returns to OK. On the host, Docker health checks mark a hung API, shell or Postgres unhealthy, and `poof-heal.timer` restarts it within a minute.
+
+**Termination protection** is on, and the root disk survives termination. To really remove the host, first turn protection off (EC2 console → instance → Actions → Instance settings → Change termination protection), and delete the leftover volume afterwards.
+
 ## Operating
 
 | Task | How |

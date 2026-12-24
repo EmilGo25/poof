@@ -9,6 +9,27 @@ if [ "$RELEASE" = "none" ]; then echo "[deploy] no release yet; run scripts/depl
 REGISTRY=$(aws ssm get-parameter --name "/poof/$STAGE/host/registry" --query Parameter.Value --output text)
 
 "$HERE/render-config.sh"
+
+# Self-healing: restart containers Docker marks unhealthy (checked every minute). Installed here,
+# not in user data, so changing it never needs an instance restart.
+cat > /etc/systemd/system/poof-heal.service <<UNIT
+[Unit]
+Description=Restart unhealthy Poof containers
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for c in \$(docker ps --filter health=unhealthy --filter name=poof- --format "{{.Names}}"); do echo "restarting unhealthy \$c"; docker restart \$c; done'
+UNIT
+cat > /etc/systemd/system/poof-heal.timer <<UNIT
+[Unit]
+Description=Check Poof container health every minute
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=1min
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now poof-heal.timer
 aws ecr get-login-password | docker login --username AWS --password-stdin "${REGISTRY%%/*}" >/dev/null
 API_IMAGE="$REGISTRY/poof-api-$STAGE:$RELEASE"
 SHELL_IMAGE="$REGISTRY/poof-shell-$STAGE:$RELEASE"

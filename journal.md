@@ -237,3 +237,19 @@ Implementation decisions made while building phase 0:
 - **Root cause of the OIDC failures:** the `AWS_DEPLOY_ROLE_ARN` secret value. After the owner re-entered it, sign-in worked. (Diagnosis note: STS checks the token signature before it looks at the role, so a wrong role or account can't be told apart with forged tokens; read-only probes did rule out the provider, thumbprint and TLS chain.)
 - **Next CI failure:** `cdk deploy` failed with `StackAccountRegionNotSpecified`. The CDK CLI didn't set `CDK_DEFAULT_ACCOUNT` in CI, and the CloudFront prefix-list lookup needs a concrete account. `scripts/lib/aws.sh` now resolves the account with `sts get-caller-identity` (`POOF_AWS_ACCOUNT`), and `bin/poof.ts` prefers it. Checked that the deploy role may assume all four CDK bootstrap roles (lookup, deploy, file and image publishing).
 - **Actual cause of both CDK failures in CI:** `infra/aws/cdk.json` (from phase 0) set `"profile": "poof"`. GitHub's runner has no such profile, so the CDK CLI ignored the OIDC credentials in the environment. It couldn't resolve the account (the earlier `StackAccountRegionNotSpecified`) and then reported "no credentials have been configured". Reproduced locally by hiding the AWS config files; removing the setting fixed it. Local commands now pass `--profile poof` explicitly (the deploy scripts already did). The explicit `POOF_AWS_ACCOUNT` stays as a guard.
+
+### Alarms and self-healing (2026-12-24)
+- The owner asked what happens if the EC2 server goes down. Before this change:
+  - crashed containers restarted (Docker) and a reboot restarted the stack (systemd);
+  - AWS hardware faults were recovered by EC2's default automatic recovery;
+  - but a hung OS or a hung container stayed down, and nothing alerted anyone.
+- The owner chose alerts to their GitHub account email and keeping the disk. **D36:**
+  - an SNS topic, with the email subscribed outside the repo;
+  - reboot and recover alarms on the host;
+  - an outside-in `/api/health` check every 5 minutes from a Lambda in eu-north-1;
+  - AgentCore SystemErrors, Errors and Throttles alarms;
+  - 30-day retention on the runtime log groups;
+  - Docker health checks plus a heal timer on the host;
+  - termination protection.
+- **Caught by `cdk diff` before shipping:** setting `DeleteOnTermination: false` in the instance's block device mapping showed the host as "may be replaced", which would lose the database. The disk setting moved to `deploy-host.sh` (EC2 `modify-instance-attribute`, idempotent, with retries for IAM propagation). The rerun diff showed only an in-place change to termination protection.
+- Container health checks were verified locally: API, shell and Postgres all reported healthy.
