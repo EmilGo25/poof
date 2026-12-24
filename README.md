@@ -42,6 +42,9 @@ npm run test:e2e -w @poof/api                  # API e2e against the poof_test d
 
 ## AWS
 
+The whole path (AWS project → CDK → host → CI/CD → alarms), with every failure we hit, is captured
+in the Claude Code skill `.claude/skills/deploy-to-aws/`.
+
 Deploys normally go through CI (merge to `main`) or `scripts/deploy-host.sh`. By hand, name the profile
 (cdk.json deliberately has none, so CI can use its own credentials):
 

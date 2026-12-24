@@ -1,0 +1,36 @@
+# Template: a Node.js web app image for the Poof-style EC2 host (linux/arm64).
+# Adapt the marked lines. Build from the repo root:
+#   docker buildx build --platform linux/arm64 -t app .
+# Reference implementations: apps/api/Dockerfile (NestJS + Prisma), apps/shell/Dockerfile (Next.js).
+
+FROM node:26-bookworm-slim AS build
+# openssl: needed by Prisma; drop it if unused.
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+
+# 1) Manifests first, for layer caching. With npm workspaces, copy EVERY workspace package.json:
+#    `npm ci` validates the whole lockfile.
+COPY package.json package-lock.json ./
+# COPY packages/<name>/package.json packages/<name>/        # ← one line per workspace
+
+# 2) Install. If a postinstall step needs env (e.g. `prisma generate` needs DATABASE_URL), pass a
+#    dummy value; generate doesn't connect.
+RUN DATABASE_URL=postgresql://build@localhost/build npm ci
+#    Workspaces: npm ci -w <app> -w <its local deps>
+
+# 3) Sources + build.
+COPY . .
+RUN npm run build
+
+FROM node:26-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
+WORKDIR /app
+COPY --from=build --chown=node:node /app /app
+# Never run as root.
+USER node
+EXPOSE 3000
+# The host adds a Docker health check against the app's health endpoint, so the app must answer
+# GET <health path> with 200 only when it (and its database) works.
+# Run pending migrations at start if the app owns a database, then exec the server (signals reach it).
+CMD ["sh", "-c", "exec node dist/main.js"]
