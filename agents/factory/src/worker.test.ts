@@ -75,6 +75,11 @@ describe('describeAuth', () => {
     expect(a.subscription).toBe(true);
     expect(a.detail).toContain('Claude subscription (max)');
   });
+  it('recognizes a setup-token login that reports no plan', () => {
+    const a = describeAuth('none', { tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiProvider: 'firstParty' });
+    expect(a).toMatchObject({ subscription: true, plan: undefined });
+    expect(a.detail).toContain('plan not reported');
+  });
   it('flags API-key or third-party billing', () => {
     expect(describeAuth('ANTHROPIC_API_KEY', { apiProvider: 'firstParty' }).subscription).toBe(false);
     expect(describeAuth('none', { apiProvider: 'bedrock' }).subscription).toBe(false);

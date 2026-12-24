@@ -24,9 +24,13 @@ export function describeAuth(
   account: { subscriptionType?: string; tokenSource?: string; apiProvider?: string },
 ): { subscription: boolean; plan?: string; detail: string } {
   const provider = account.apiProvider ?? 'firstParty';
-  const subscription = apiKeySource === 'none' && provider === 'firstParty' && !!account.subscriptionType;
+  // A subscription OAuth token on the first-party API with no API key. Tokens from
+  // `claude setup-token` don't report a plan name, so the token source counts too.
+  const oauthToken =
+    !!account.subscriptionType || account.tokenSource === 'CLAUDE_CODE_OAUTH_TOKEN' || /oauth|claude\.ai/i.test(account.tokenSource ?? '');
+  const subscription = apiKeySource === 'none' && provider === 'firstParty' && oauthToken;
   const parts = [
-    subscription ? `Claude subscription (${account.subscriptionType})` : 'NOT a Claude subscription',
+    subscription ? `Claude subscription (${account.subscriptionType ?? 'plan not reported'})` : 'NOT a Claude subscription',
     `token: ${account.tokenSource ?? 'unknown'}`,
     `api key: ${apiKeySource}`,
     `provider: ${provider}`,

@@ -162,6 +162,51 @@ export class PoofCoreStack extends Stack {
       new CfnOutput(this, 'FactoryEndpointName', { value: endpoint.name });
     }
 
+    // The hosted Poof API (Render) has no AWS sign-in, so it uses this user's access key.
+    // The key itself is created by the owner in the console and stored only in Render.
+    // Least privilege: Poof's own secrets, invoking the factory runtime, and the Bedrock check.
+    const hostedApi = new iam.User(this, 'HostedApiUser', { userName: `poof-render-${stage}` });
+    const agentSecrets = `arn:aws:secretsmanager:${this.region}:${this.account}:secret:poof/${stage}/agents/*`;
+    hostedApi.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ManageAgentConnectionSecrets',
+        actions: [
+          'secretsmanager:CreateSecret',
+          'secretsmanager:PutSecretValue',
+          'secretsmanager:GetSecretValue',
+          'secretsmanager:DescribeSecret',
+          'secretsmanager:DeleteSecret',
+          'secretsmanager:TagResource',
+        ],
+        resources: [agentSecrets],
+      }),
+    );
+    hostedApi.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'LegacyClaudeTokenSecret',
+        actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret', 'secretsmanager:PutSecretValue'],
+        resources: [this.claudeToken.secretArn],
+      }),
+    );
+    hostedApi.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvokeFactoryRuntime',
+        actions: ['bedrock-agentcore:InvokeAgentRuntime'],
+        resources: [`arn:aws:bedrock-agentcore:${this.region}:${this.account}:runtime/poof_factory_${stage}-*`],
+      }),
+    );
+    hostedApi.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'BedrockChatCheck',
+        actions: ['bedrock:InvokeModel'],
+        resources: [
+          `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/eu.anthropic.*`,
+          'arn:aws:bedrock:*::foundation-model/anthropic.*',
+        ],
+      }),
+    );
+    new CfnOutput(this, 'HostedApiUserName', { value: hostedApi.userName });
+
     new CfnOutput(this, 'ClaudeTokenSecretArn', { value: this.claudeToken.secretArn });
     new CfnOutput(this, 'ArtifactsBucketName', { value: this.artifacts.bucketName });
     new CfnOutput(this, 'FactoryRepoUri', { value: this.factoryRepo.repositoryUri });

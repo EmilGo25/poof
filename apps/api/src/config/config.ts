@@ -13,11 +13,15 @@ function required(name: string): string {
 
 export interface PoofConfig {
   port: number;
+  /** 127.0.0.1 locally; 0.0.0.0 on a host like Render. */
+  host: string;
   databaseUrl: string;
   shellOrigin: string;
   apiOrigin: string;
   ownerLogin: string;
   poofHome: string;
+  /** GitHub App credentials file; on Render a read-only secret file (/etc/secrets/github-app.json). */
+  githubAppFile: string;
   secureCookies: boolean;
   awsRegion: string;
   bedrockChatModelId: string;
@@ -34,13 +38,16 @@ export interface PoofConfig {
 
 export function loadConfig(): PoofConfig {
   const apiOrigin = process.env.API_ORIGIN ?? 'http://localhost:4001';
+  const poofHome = expandHome(process.env.POOF_HOME ?? '~/.poof');
   return {
     port: Number(process.env.PORT ?? 4001),
+    host: process.env.HOST ?? '127.0.0.1',
     databaseUrl: required('DATABASE_URL'),
     shellOrigin: process.env.SHELL_ORIGIN ?? 'http://localhost:4000',
     apiOrigin,
     ownerLogin: required('POOF_OWNER_GITHUB_LOGIN'),
-    poofHome: expandHome(process.env.POOF_HOME ?? '~/.poof'),
+    poofHome,
+    githubAppFile: process.env.POOF_GITHUB_APP_FILE ?? `${poofHome}/github-app.json`,
     secureCookies: apiOrigin.startsWith('https://'),
     awsRegion: process.env.AWS_REGION ?? 'eu-north-1',
     // EU inference profile, verified with `aws bedrock list-inference-profiles` (D19 fallback, D22).

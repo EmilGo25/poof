@@ -12,6 +12,6 @@ async function bootstrap() {
   // The shell (:4000) calls the API (:4001) with the owner's session cookie.
   app.enableCors({ origin: config.shellOrigin, credentials: true });
   app.enableShutdownHooks();
-  await app.listen(config.port, '127.0.0.1');
+  await app.listen(config.port, config.host);
 }
 await bootstrap();

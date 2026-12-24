@@ -18,7 +18,7 @@
     "test:e2e": "npm run test:e2e -w @poof/api"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=26"
   },
   "devDependencies": {
     "concurrently": "^10.1.0"

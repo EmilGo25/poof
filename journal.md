@@ -170,3 +170,19 @@ Implementation decisions made while building phase 0:
 - **D30, per-project policy in the DB:** connection, max cost per run (the SDK's `maxBudgetUsd`, at API-price equivalent), max turns, and extra blocked tool rules. It deliberately isn't in `poof.yaml`, where the agent could raise its own limits through a PR.
 - **D31, guided sign-in deferred.** Claude subscriptions have no official third-party OAuth, so it would mean scripting the CLI's interactive `setup-token` flow, which is fragile. The benefit is also small, because the token is long-lived.
 - Runs now record which connection they used and whether they were billed to the subscription (`authSubscription`). The run page shows both.
+
+### Poof on Render (2026-12-24)
+- The owner set up a Render web service and asked for its settings. Poof was built for localhost only (D2), so it needed changes first. The owner chose:
+  - **an access key for a limited IAM user**, over Roles Anywhere or keeping AWS calls local;
+  - **two services + Render Postgres**, over one service or a blueprint.
+- **D32:**
+  - The shell proxies `/api/*` to the API's Render internal address (`POOF_API_INTERNAL_URL`), so browser, cookies and OAuth callbacks all use the shell's origin. Compression is off when proxying, so the run SSE stream isn't buffered.
+  - The API listens on `HOST` (Render: `0.0.0.0`; local stays `127.0.0.1`).
+  - The GitHub App credentials come from a Render secret file (`POOF_GITHUB_APP_FILE`).
+  - CDK adds the IAM user `poof-render-dev` with no access key. Its permissions: manage `poof/dev/agents/*` secrets, read and write the legacy token secret, invoke `poof_factory_dev-*`, and call Bedrock Claude for the status check. The owner creates the key in the console and puts it straight into Render.
+  - Node is pinned to 26 (`.node-version`).
+- Verified locally:
+  - the Render build commands;
+  - a production shell build proxying `/api/*` (health, 401, OAuth redirect and `Set-Cookie` all pass through);
+  - all API tests.
+- **Connection check on AgentCore worked** ("poof ok", cost equivalent $0.03, 50 s including cold start). It showed that tokens from `claude setup-token` don't report a plan name, so the auth line said "NOT a Claude subscription" even though it was one (OAuth token, no API key, first-party API). Fixed: an OAuth token source now counts as a subscription, with the plan shown as "plan not reported".

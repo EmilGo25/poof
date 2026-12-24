@@ -86,11 +86,22 @@ describe('PoofCoreStack with a factory image', () => {
     t.resourceCountIs('AWS::BedrockAgentCore::RuntimeEndpoint', 1);
   });
 
+  const policiesOf = (key: 'Roles' | 'Users') =>
+    JSON.stringify(Object.values(t.findResources('AWS::IAM::Policy')).filter((p) => (p as { Properties: Record<string, unknown> }).Properties[key]));
+
   it('lets the runtime read only agent-connection secrets under poof/dev/agents/', () => {
-    const policies = JSON.stringify(t.findResources('AWS::IAM::Policy'));
+    const policies = policiesOf('Roles');
     expect(policies).toContain('ReadAgentConnectionSecrets');
     expect(policies).toContain(':secret:poof/dev/agents/*');
     expect(policies).not.toMatch(/secretsmanager:(PutSecretValue|CreateSecret|ListSecrets)/);
+  });
+
+  it('gives the hosted API user only Poof-scoped permissions and no access key', () => {
+    t.hasResourceProperties('AWS::IAM::User', { UserName: 'poof-render-dev' });
+    t.resourceCountIs('AWS::IAM::AccessKey', 0);
+    const policies = policiesOf('Users');
+    expect(policies).toContain('ManageAgentConnectionSecrets');
+    expect(policies).not.toMatch(/"Action":"\*"|"Resource":"\*"|secretsmanager:\*|iam:/);
   });
 
   it('skips the runtime when no image tag is given', () => {
