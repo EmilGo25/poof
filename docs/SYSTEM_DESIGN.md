@@ -288,6 +288,9 @@ deploy:
       env: { NODE_ENV: production }
       secrets: [ANTHROPIC_API_KEY]  # names only; the owner fills the values in Poof
   postgres: { version: 17 }         # optional
+  integrations:                     # optional, v2
+    github_app: { login: true, permissions: { contents: read } }
+    oauth: [{ provider: google, secrets: [GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET] }]
 ```
 
 **Environments.** Every published project has `qa` and `prod` on the projects host, as in the local design (§4.3): separate containers, separate Docker networks and separate Postgres containers (a QA database never sees prod data), each with its own CloudFront address. The same image moves from QA to prod; only the env file differs. Secrets are shared between QA and prod for now (D20). Throwaway per-PR environments (for example Lambda MicroVMs) were considered and set aside for now; they stay an option behind the same spec.
@@ -301,18 +304,26 @@ deploy:
 | `secrets` | yes | One Secrets Manager secret per project and name, values set by the owner in Poof, rendered into the container's env file at release |
 | Worker / cron services | v2 | Non-public containers; cron through a systemd timer |
 | Object storage | v2 | One S3 bucket per project, access through the host role scoped to that bucket |
+| `integrations.github_app` | v2 | A GitHub App for the project itself (login with GitHub, repo access), created through GitHub's app-manifest flow like Poof's own app (`apps/api/src/github/setup.controller.ts`). See *Integrations* below |
+| `integrations.oauth` | v2 | Guided setup for providers without a manifest flow (Google, Stripe, …): Poof shows the exact callback URLs and the secret fields to fill |
 | Managed Postgres (RDS) | later | When a project needs it; it changes the cost estimate a lot, so the approval screen must show it |
+
+**Repo access (v1).** Publish needs Poof's existing GitHub App installed on the project repo (no new app per project). Before Analyze, Poof checks the installation; if it's missing, the Publish page shows **Install on this repo**, which opens the app's installation page on GitHub, and the run continues once the installation appears.
+
+**Integrations (v2).** Callback URLs only exist after the environments do, which is what broke Poof's own GitHub login after the move to AWS (it was created with localhost URLs). So integrations get their own stage, after Apply and before the first QA release:
+* `github_app`: Poof builds the manifest (name, permissions, callback URLs for both QA and prod, webhooks off unless asked for), the Publish page shows **Create GitHub App**, and the owner confirms on GitHub. GitHub requires that confirmation, and it's the right gate. GitHub's callback hands the credentials to Poof, which writes them straight into the project's secrets and env files; they never pass through chat, logs or the repo. If an environment's address changes, Poof shows the URLs to update.
+* `oauth`: the page lists each provider's callback URLs for QA and prod, with fields for the secrets the spec names. The stage completes when they're filled.
 
 **Run states.** Publish is a new run kind in the existing orchestrator (§4.1), not a new system.
 
-* First publish: `analyzing → proposal_open → awaiting_approval → merging → building → applying → releasing_qa → testing_qa → awaiting_promotion → releasing_prod → verifying_prod → live` or `failed`.
+* First publish: `checking_repo_access → analyzing → proposal_open → awaiting_approval → merging → building → applying → [integrations] → releasing_qa → testing_qa → awaiting_promotion → releasing_prod → verifying_prod → live` or `failed`. `[integrations]` (v2) runs only when the spec has any, and waits for the owner.
 * Later merges: `building → releasing_qa → testing_qa → awaiting_promotion → releasing_prod → verifying_prod`. `testing_qa` runs the project's `factory.e2e` command against the QA address (the smoke crawl until bootstrap adds tests, §4.4). Promotion is an owner approval; auto-promote on green QA can be a per-project setting later (D30). A merge that changes the `deploy:` spec goes back through `previewing → awaiting_approval` before `applying`.
 * Rollback re-releases the previous image tag to prod. QA can be reset to prod's release. A database migration that breaks rollback remains a known limitation, as with LocalTarget.
 * `AwsTarget` implements the `DeployTarget` interface (§4.3) for all of this.
 
 **Publish UI.** A dedicated page per project, `/projects/<name>/publish`, shows the whole path from repo to live address. It reads the same run events the factory already streams over SSE (`packages/events`), so it updates live.
 
-* **Pipeline view:** the stages in order (Analyze, Proposal PR, Approval, Build, Apply, Release QA, Test QA, Promote, Release prod, Verify, Live), each with its state (waiting, running, passed, failed, skipped), start time and duration. A failed stage shows its error and a link to the full log. Test QA shows the e2e results per test, with screenshots and traces for failures.
+* **Pipeline view:** the stages in order (Repo access, Analyze, Proposal PR, Approval, Build, Apply, Integrations, Release QA, Test QA, Promote, Release prod, Verify, Live), each with its state (waiting, running, passed, failed, skipped), start time and duration. A failed stage shows its error and a link to the full log. Test QA shows the e2e results per test, with screenshots and traces for failures.
 * **Stage details:** expanding a stage shows its log stream (agent transcript for Analyze, CodeBuild log for Build, CloudFormation events for Apply, release and health-check output for Release and Verify).
 * **Promote panel:** at the Promote stage, the QA address to try, the QA test results and the commits since prod, with **Promote to prod**.
 * **Approval panel:** at the approval stage, the PR link, the proposed spec, the `cdk diff`, the cost estimate and the secrets to fill, with **Approve** and **Reject**. Approving here is the same approval as anywhere else in Poof.
@@ -343,8 +354,8 @@ deploy:
 
 | Phase | Scope |
 |---|---|
-| v1 | Publish UI (pipeline, approval panel, live status, history), spec and validation, the three v1 blocks, projects host, CodeBuild, per-project stack and CloudFront, approval screen with `cdk diff` (cost estimate may follow), deploy on merge, rollback. Pilot: form-filler |
-| v2 | Read-only AWS MCP tools for the agent (docs, pricing, Region availability, and describe and log reads scoped to the project's tags); cost estimate on the approval screen; worker, cron and bucket blocks |
+| v1 | Publish UI (pipeline, approval panel, live status, history), repo-installation check, spec and validation, the three v1 blocks, projects host, CodeBuild, per-project stack and CloudFront, approval screen with `cdk diff` (cost estimate may follow), deploy on merge, rollback. Pilot: form-filler |
+| v2 | Read-only AWS MCP tools for the agent (docs, pricing, Region availability, and describe and log reads scoped to the project's tags); cost estimate on the approval screen; worker, cron and bucket blocks; integrations (GitHub App through the manifest flow, guided OAuth setup) |
 | v3 | Deploy-failure diagnosis: an agent with the read-only tools and the skill's troubleshooting table opens a fix PR. Agent-proposed catalog blocks, as reviewed PRs to `infra/projects` |
 
 **Pilot: form-filler.** One Next.js service, no database, one secret (`ANTHROPIC_API_KEY`). The proposal PR adds a Dockerfile, a health route, `next start` on the container port, and the `deploy:` section. Done when QA and prod are live at their own CloudFront addresses, a merge reaches QA and passes its tests, promotion updates prod, a rollback works, and its site check reports to the alerts topic.
