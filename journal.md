@@ -120,3 +120,13 @@ Implementation decisions made while building phase 0:
   - The AgentCore runtimes themselves come in phase 1, once the worker image exists.
   - No AWS Budgets resource: the project's spend limit is managed in AWS Settings.
 - **Open item:** calling Bedrock currently returns *"Your account is currently being verified"* (new AWS project). Retry later. Phase 1's chat isn't affected yet.
+
+### Phase 0 complete (2026-12-24)
+- The owner created the GitHub App **`poof-emilgo25`** through the manifest flow (credentials in `~/.poof/github-app.json`, mode 600) and installed it on `form-filler`.
+- Logged in with GitHub, which created an owner session for `EmilGo25`. Registered **form-filler**: prod `:3010`, QA `:3011`, bootstrap `pending`.
+- **Exit criterion met:** log in with GitHub → see projects → open one on its port.
+- **Bedrock status update:** account verification has finished, and two new blockers showed up:
+  1. Claude Haiku 4.5 and Sonnet 4.6 return *"Model use case details have not been submitted for this account"*. Anthropic models need a **one-time usage form**, submitted by the owner in the Bedrock console. It asks for company and use-case details.
+  2. **Claude Sonnet 5 and Opus 5** return *"not available for this account"*, with `agreementAvailability: NOT_AVAILABLE`. This may be a FREE-plan restriction; re-check after the usage form.
+
+  If the newest models stay unavailable, **D19 falls back to Claude Sonnet 4.6 on Bedrock (`eu.anthropic.claude-sonnet-4-6`)** for the chat orchestrator. The factory isn't affected, because it uses the Claude subscription.
