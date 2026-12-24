@@ -21,7 +21,10 @@ export interface PoofConfig {
   secureCookies: boolean;
   awsRegion: string;
   bedrockChatModelId: string;
+  /** Legacy single-token secret from phase 1; imported as the first connection. */
   claudeTokenSecretId: string;
+  /** CDK stage: names Secrets Manager paths (poof/<stage>/agents/…). */
+  stage: string;
   /** local: the worker container on WORKER_URL; agentcore: the AgentCore runtime (§4.2). */
   workerMode: 'local' | 'agentcore';
   workerUrl: string;
@@ -43,6 +46,7 @@ export function loadConfig(): PoofConfig {
     // EU inference profile, verified with `aws bedrock list-inference-profiles` (D19 fallback, D22).
     bedrockChatModelId: process.env.BEDROCK_CHAT_MODEL_ID ?? 'eu.anthropic.claude-sonnet-4-6',
     claudeTokenSecretId: process.env.CLAUDE_TOKEN_SECRET_ID ?? 'poof/dev/claude-oauth-token',
+    stage: process.env.POOF_STAGE ?? 'dev',
     workerMode: process.env.WORKER_MODE === 'agentcore' ? 'agentcore' : 'local',
     workerUrl: process.env.WORKER_URL ?? 'http://localhost:8080',
     factoryRuntimeArn: process.env.FACTORY_RUNTIME_ARN ?? null,

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Sparkles } from "lucide-react";
+import { AgentPolicyCard } from "@/components/agent-policy";
 import { GatedPage } from "@/components/gated-page";
 import { RunStateBadge } from "@/components/run-state-badge";
 import { Button } from "@/components/ui/button";
@@ -95,6 +96,8 @@ function Factory({ slug }: { slug: string }) {
           </CardContent>
         </form>
       </Card>
+
+      <AgentPolicyCard slug={slug} />
 
       <section className="space-y-2">
         <h2 className="text-sm font-medium text-muted-foreground">Runs</h2>

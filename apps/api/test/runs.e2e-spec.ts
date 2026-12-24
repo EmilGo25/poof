@@ -10,6 +10,7 @@ import { App } from 'supertest/types.js';
 import { SESSION_COOKIE, SessionService } from '../src/auth/session.service.js';
 import { GitHubService } from '../src/github/github.service.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
+import { SECRET_STORE } from '../src/agents/secret-store.js';
 import { WORKER_CLIENT } from '../src/runs/worker.client.js';
 
 process.env.DATABASE_URL = 'postgresql://poof:poof@localhost:5433/poof_test';
@@ -19,9 +20,23 @@ process.env.POOF_HOME = mkdtempSync(join(tmpdir(), 'poof-e2e-'));
 const invocations: WorkerInvocation[] = [];
 let outcome: 'pr_opened' | 'no_changes' | 'failed' = 'pr_opened';
 
+const secrets = new Map<string, string>();
+const fakeSecrets = {
+  create: vi.fn(async (n: string, v: string) => void secrets.set(n, v)),
+  put: vi.fn(async (n: string, v: string) => void secrets.set(n, v)),
+  remove: vi.fn(async (n: string) => void secrets.delete(n)),
+  isSet: vi.fn(async (n: string) => !!secrets.get(n) && !secrets.get(n)!.startsWith('{')),
+};
+
 const fakeWorker = {
   async *invoke(inv: WorkerInvocation) {
     invocations.push(inv);
+    yield toSse(event({ type: 'auth', agent: 'claude-code', subscription: true, plan: 'max', detail: 'Claude subscription (max)' }));
+    if (inv.phase === 'check') {
+      const ok = secrets.get(inv.agent.secretId) !== 'sk-ant-oat01-revoked-token-xxxxxxxx';
+      yield toSse(event({ type: 'phase_result', outcome: ok ? 'check_ok' : 'failed', summary: ok ? 'poof ok' : 'Invalid bearer token' }));
+      return;
+    }
     yield toSse(event({ type: 'status', step: 'implementing' }));
     const split = toSse(event({ type: 'action', tool: 'Edit', summary: 'app/page.tsx' }));
     yield split.slice(0, 10); // one SSE frame split across two chunks
@@ -67,12 +82,15 @@ describe('Runs (e2e)', () => {
       .useValue(fakeGitHub)
       .overrideProvider(WORKER_CLIENT)
       .useValue(fakeWorker)
+      .overrideProvider(SECRET_STORE)
+      .useValue(fakeSecrets)
       .compile();
     app = moduleRef.createNestApplication();
     app.use(cookieParser());
     await app.init();
     const prisma = app.get(PrismaService);
     await prisma.project.deleteMany();
+    await prisma.agentConnection.deleteMany();
     await prisma.project.create({
       data: {
         slug: 'app',
@@ -88,11 +106,67 @@ describe('Runs (e2e)', () => {
 
   afterAll(async () => {
     await app.get(PrismaService).project.deleteMany();
+    await app.get(PrismaService).agentConnection.deleteMany();
     await app.close();
   });
 
   const http = () => request(app.getHttpServer());
   const getRun = (id: string) => http().get(`/runs/${id}`).set('Cookie', cookie).then((r) => r.body);
+
+  const TOKEN = 'sk-ant-oat01-' + 'a'.repeat(40);
+
+  it('refuses runs until a coding agent is connected', async () => {
+    const res = await http().post('/runs').set('Cookie', cookie).send({ projectSlug: 'app', prompt: 'too early' }).expect(400);
+    expect(res.body.message).toMatch(/Connections/);
+  });
+
+  it('manages connections without ever returning the credential', async () => {
+    await http()
+      .post('/connections')
+      .set('Cookie', cookie)
+      .send({ agent: 'claude-code', authKind: 'subscription_token', label: 'Mine', credential: 'not-a-token' })
+      .expect(400);
+    const { body: conn } = await http()
+      .post('/connections')
+      .set('Cookie', cookie)
+      .send({ agent: 'claude-code', authKind: 'subscription_token', label: 'Mine', credential: TOKEN })
+      .expect(201);
+    expect(conn).toMatchObject({ isDefault: true, status: 'unverified', agentLabel: 'Claude Code' });
+    expect(JSON.stringify(conn)).not.toContain(TOKEN);
+    expect(conn).not.toHaveProperty('secretId');
+    expect(fakeSecrets.create).toHaveBeenCalledWith(`poof/dev/agents/${conn.id}`, TOKEN);
+
+    const tested = await http().post(`/connections/${conn.id}/test`).set('Cookie', cookie).expect(200);
+    expect(tested.body).toMatchObject({ ok: true, subscription: true, connection: { status: 'ok', plan: 'max' } });
+
+    // A second connection doesn't steal the default unless asked; a bad token fails its test.
+    const { body: other } = await http()
+      .post('/connections')
+      .set('Cookie', cookie)
+      .send({ agent: 'claude-code', authKind: 'subscription_token', label: 'Old', credential: 'sk-ant-oat01-revoked-token-xxxxxxxx' })
+      .expect(201);
+    expect(other.isDefault).toBe(false);
+    const bad = await http().post(`/connections/${other.id}/test`).set('Cookie', cookie).expect(200);
+    expect(bad.body).toMatchObject({ ok: false, connection: { status: 'error' } });
+    const list = await http().get('/connections').set('Cookie', cookie).expect(200);
+    expect(list.body.map((c: { label: string }) => c.label)).toEqual(['Mine', 'Old']);
+    await http().delete(`/connections/${other.id}`).set('Cookie', cookie).expect(204);
+    expect(fakeSecrets.remove).toHaveBeenCalledWith(`poof/dev/agents/${other.id}`);
+  });
+
+  it('stores the per-project policy and sends it to the worker', async () => {
+    await http()
+      .put('/projects/app/agent-policy')
+      .set('Cookie', cookie)
+      .send({ agentConnectionId: null, maxBudgetUsd: 2.5, maxTurns: 40, disallowedTools: ['rm -rf /'] })
+      .expect(400);
+    const { body } = await http()
+      .put('/projects/app/agent-policy')
+      .set('Cookie', cookie)
+      .send({ agentConnectionId: null, maxBudgetUsd: 2.5, maxTurns: 40, disallowedTools: ['Bash(psql:*)'] })
+      .expect(200);
+    expect(body).toEqual({ agentConnectionId: null, maxBudgetUsd: 2.5, maxTurns: 40, disallowedTools: ['Bash(psql:*)'] });
+  });
 
   it('runs implement → awaiting approval → merged', async () => {
     const { body: created } = await http()
@@ -107,7 +181,9 @@ describe('Runs (e2e)', () => {
     expect(run.approvals).toEqual([expect.objectContaining({ gate: 'code', status: 'pending' })]);
 
     // The worker got a repo-scoped token, the manifest's verify command and the bot identity.
-    expect(invocations[0]).toMatchObject({
+    const inv = invocations.find((i) => i.phase === 'implement');
+    expect(inv).toMatchObject({
+      agent: { kind: 'claude-code', maxBudgetUsd: 2.5, maxTurns: 40, disallowedTools: ['Bash(psql:*)'] },
       repo: { fullName: 'owner/app', baseBranch: 'main', token: 'ghs_scoped' },
       verify: 'npm test',
       branch: created.branch,
@@ -122,7 +198,8 @@ describe('Runs (e2e)', () => {
     const types = (await app.get(PrismaService).runEvent.findMany({ where: { runId: created.id }, orderBy: { seq: 'asc' } })).map(
       (e) => e.type,
     );
-    expect(types).toEqual(['status', 'status', 'action', 'phase_result', 'status', 'status']);
+    expect(types).toEqual(['status', 'auth', 'status', 'action', 'phase_result', 'status', 'status']);
+    expect(run.authSubscription).toBe(true);
   });
 
   it('refuses to approve twice and supports rejecting', async () => {

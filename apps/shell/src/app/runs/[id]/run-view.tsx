@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, CheckCircle2, CircleAlert, ExternalLink, GitPullRequest, Terminal, Wrench, XCircle } from "lucide-react";
+import { ArrowLeft, CheckCircle2, CircleAlert, ExternalLink, GitPullRequest, KeyRound, Terminal, Wrench, XCircle } from "lucide-react";
 import { GatedPage } from "@/components/gated-page";
 import { isActive, RunStateBadge } from "@/components/run-state-badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -63,9 +63,19 @@ function EventRow({ e }: { e: RunEvent }) {
         <li className="flex gap-3 text-sm">
           {meta}
           <span className="font-medium">
-            {e.outcome === "pr_opened" ? `PR #${e.pr?.number} opened` : e.outcome === "no_changes" ? "No changes" : "Phase failed"}
+            {e.outcome === "pr_opened" ? `PR #${e.pr?.number} opened` : e.outcome === "no_changes" ? "No changes" : e.outcome === "check_ok" ? "Check passed" : "Phase failed"}
             {e.filesChanged && <span className="font-normal text-muted-foreground"> · {e.filesChanged.length} file(s)</span>}
             {e.durationMs !== undefined && <span className="font-normal text-muted-foreground"> · {Math.round(e.durationMs / 1000)}s</span>}
+          </span>
+        </li>
+      );
+    case "auth":
+      return (
+        <li className="flex gap-3 text-sm">
+          {meta}
+          <span className={`flex items-center gap-2 ${e.subscription ? "text-muted-foreground" : "text-destructive"}`}>
+            <KeyRound className="size-3.5 shrink-0" />
+            {e.detail}
           </span>
         </li>
       );
@@ -102,7 +112,7 @@ function RunDetail({ id }: { id: string }) {
       setEvents((prev) => [...prev, e]);
       if (e.type === "status" || e.type === "phase_result" || e.type === "error") load().catch(() => undefined);
     };
-    for (const t of ["status", "message", "action", "verify", "phase_result", "error"]) source.addEventListener(t, onEvent);
+    for (const t of ["status", "auth", "message", "action", "verify", "phase_result", "error"]) source.addEventListener(t, onEvent);
     return () => source.close();
   }, [id, load]);
 
@@ -138,6 +148,13 @@ function RunDetail({ id }: { id: string }) {
         <div className="flex flex-wrap items-center gap-2">
           <RunStateBadge state={run.state} />
           <span className="font-mono text-xs text-muted-foreground">{run.branch}</span>
+          {run.agentConnection && (
+            <span className="text-xs text-muted-foreground">
+              · {run.agentConnection.label}
+              {run.authSubscription === true && " (subscription)"}
+              {run.authSubscription === false && <span className="text-destructive"> (not on subscription)</span>}
+            </span>
+          )}
           {run.costUsd != null && <span className="text-xs text-muted-foreground">· ${run.costUsd.toFixed(2)} equiv.</span>}
         </div>
         <p className="whitespace-pre-wrap text-lg">{run.prompt}</p>

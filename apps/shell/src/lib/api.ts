@@ -100,6 +100,8 @@ export interface Run {
   updatedAt: string;
   project: { slug: string; name: string; icon: string | null; repoPath: string };
   approvals?: Array<{ id: string; gate: string; status: string; decidedAt: string | null }>;
+  authSubscription?: boolean | null;
+  agentConnection?: { id: string; label: string; agent: string; plan: string | null } | null;
 }
 
 export type RunEvent =
@@ -110,7 +112,7 @@ export type RunEvent =
   | {
       ts: string;
       type: "phase_result";
-      outcome: "pr_opened" | "no_changes" | "failed";
+      outcome: "pr_opened" | "no_changes" | "failed" | "check_ok";
       summary: string;
       pr?: { number: number; url: string };
       filesChanged?: string[];
@@ -118,4 +120,34 @@ export type RunEvent =
       costUsd?: number;
       durationMs?: number;
     }
+  | { ts: string; type: "auth"; agent: string; subscription: boolean; plan?: string; detail: string }
   | { ts: string; type: "error"; message: string };
+
+export interface AgentKind {
+  kind: string;
+  label: string;
+  authKinds: Array<{ kind: string; label: string; howTo: string; placeholder: string; subscription: boolean }>;
+}
+
+export interface Connection {
+  id: string;
+  agent: string;
+  agentLabel: string;
+  authKind: string;
+  authLabel: string;
+  label: string;
+  isDefault: boolean;
+  status: "unverified" | "ok" | "error";
+  statusDetail: string | null;
+  plan: string | null;
+  credentialSetAt: string;
+  lastCheckedAt: string | null;
+  lastUsedAt: string | null;
+}
+
+export interface AgentPolicy {
+  agentConnectionId: string | null;
+  maxBudgetUsd: number | null;
+  maxTurns: number | null;
+  disallowedTools: string[];
+}

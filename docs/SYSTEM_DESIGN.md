@@ -44,6 +44,10 @@ Poof is a **personal gateway and software factory for private AI projects**.
 | D25 | **Claude token in AWS Secrets Manager** (`poof/<stage>/claude-oauth-token`), not the AgentCore Identity vault | Simpler for one owner: Poof writes it (PutSecretValue), only the runtime role reads it. Revisit if Poof gets other users. |
 | D26 | **Factory runtime in PUBLIC network mode** for dev, with IAM (SigV4) inbound auth | The worker needs outbound GitHub, Anthropic and npm access. A VPC with NAT costs money and isn't needed for one owner. |
 | D27 | **Code gate always on; merge = squash** via the API, branch deleted | The PR is the review surface. Approving in Poof squash-merges; rejecting closes the PR. Merges/closes done on GitHub are picked up by polling (30 s). |
+| D28 | **Coding agents are pluggable** (`CodingAgent` in the worker, an agent-kind registry in the API). Claude Code is the only implementation for now | Adding an agent = one worker module + one registry entry; runs, connections and policy don't change. |
+| D29 | **Agent connections** replace the single Claude token: one Secrets Manager secret per connection (`poof/<stage>/agents/<id>`), metadata in Postgres, one default | The API creates/replaces/deletes secrets with the owner's credentials; the runtime role can only read `poof/<stage>/agents/*` (and the legacy token). Each invocation names its secret id; the value never travels. Test = one tool-less agent turn on the worker (`check` phase). |
+| D30 | **Per-project agent policy in Poof's DB** (connection, max cost per run, max turns, extra blocked tools), not in `poof.yaml` | The agent can't raise its own limits through a PR. Pushing, remotes and web access stay blocked regardless. |
+| D31 | **Guided sign-in deferred.** There is no official third-party OAuth for Claude subscriptions; it would mean scripting the CLI's interactive `setup-token` flow | Pasting a long-lived token stays the method until it's a real pain. |
 | D22 | **AWS region `eu-north-1`**, profile `poof` (new AWS experience project, FREE plan, $100 credits; Bedrock, AgentCore, ECR, S3, CodeBuild, CloudFormation, Secrets Manager, KMS and CloudWatch are all on the free-plan list) | All AWS resources go there. Other regions are blocked by an organization policy. Bedrock Claude via `eu.*` inference profiles. |
 
 ## 2. Prior art: what we borrow
@@ -164,7 +168,8 @@ stateDiagram-v2
 * Steps (implement): clone → drop the token from `.git/config` → install → Claude Code (Agent SDK, `dontAsk` + tool allowlist, no push/remote/web) → verify with up to 2 fix loops (resumed session) → commit as the app bot → push `poof/<run>` → open the PR.
 * Local dev runs the same image with docker (`WORKER_MODE=local`); `WORKER_MODE=agentcore` invokes the runtime with one runtime session per run.
 * Credentials:
-  * Claude token from Secrets Manager (D25), injected only into the agent process as `CLAUDE_CODE_OAUTH_TOKEN`, with `ANTHROPIC_API_KEY` unset.
+  * The run's agent connection (D29): the invocation names a Secrets Manager id, the worker reads it with the runtime role and injects it only into the agent process (for Claude Code: `CLAUDE_CODE_OAUTH_TOKEN`, with `ANTHROPIC_API_KEY` unset). Every run logs an `auth` event (subscription or not, plan), never the email or the credential.
+  * Per-project limits (D30) are passed as `maxBudgetUsd`, `maxTurns` and extra `disallowedTools`.
   * A **1-hour GitHub installation token for one repo**, minted by the API and passed in the invocation payload. It is never logged.
 * A safety-net PR opens if the agent didn't open one.
 
@@ -242,7 +247,7 @@ When a project is registered, Poof offers a **bootstrap run**. It is a normal fa
 
 ### 4.5 Claude subscription authentication (owner only)
 
-* **POC:** run `claude setup-token` locally and paste the token into Settings. It is stored in AWS Secrets Manager (D25) and never shown again.
+* **POC:** run `claude setup-token` locally and add it in Settings → Connections. It is stored in AWS Secrets Manager (D29) and never shown again. Connections can be tested, replaced, made default and deleted.
 * **Later:** a guided login inside Poof, where a worker session runs `setup-token` and Poof relays the URL and code.
 * Policy: individual use only (D1). API-key or Bedrock connections are the path if Poof ever has other users.
 
@@ -311,7 +316,9 @@ The **Claude subscription token can't be used here.** It authenticates Claude Co
 owner(github_user_id, login, created_at)                         -- exactly one row
 projects(id, slug, name, icon, repo_provider, repo_path, manifest jsonb, bootstrap_state, created_at)
 environments(id, project_id, name, port, health_path, live_sha, prev_shas text[], process_state)
-model_connections(id, kind, vault_ref, is_default, verified_at)
+agent_connections(id, agent, auth_kind, label, secret_id, owns_secret, is_default, status, status_detail,
+                  plan, credential_set_at, last_checked_at, last_used_at)     -- D29, value only in Secrets Manager
+projects += agent_connection_id, max_budget_usd, max_turns, disallowed_tools text[]   -- D30
 runs(id, project_id, origin, prompt, context_s3, state, phase, branch, pr_url, merged_sha,
      usage jsonb, created_at, updated_at)
 run_events(run_id, seq, type, payload jsonb, s3_ref, ts)

@@ -38,6 +38,15 @@ model Project {
   environments   Environment[]
   runs           Run[]
 
+  // Agent policy (per project). Lives in Poof's DB, not poof.yaml, so the agent can't raise its own limits.
+  /// null = use the default connection
+  agentConnectionId String?
+  agentConnection   AgentConnection? @relation(fields: [agentConnectionId], references: [id], onDelete: SetNull)
+  maxBudgetUsd      Float?
+  maxTurns          Int?
+  /// Extra deny rules, e.g. Bash(psql:*), added to the worker's fixed deny list
+  disallowedTools   String[]         @default([])
+
   @@map("projects")
 }
 
@@ -78,6 +87,10 @@ model Run {
   summary     String?
   error       String?
   costUsd     Float?
+  agentConnectionId String?
+  agentConnection   AgentConnection? @relation(fields: [agentConnectionId], references: [id], onDelete: SetNull)
+  /// From the worker's auth event: true when billed to a subscription
+  authSubscription  Boolean?
   createdAt   DateTime   @default(now())
   updatedAt   DateTime   @updatedAt
   events      RunEvent[]
@@ -113,4 +126,33 @@ model Approval {
 
   @@index([runId])
   @@map("approvals")
+}
+
+/// A coding-agent account Poof can run with (Settings → Connections). The credential lives only
+/// in AWS Secrets Manager under `secretId`; Poof never stores or returns it.
+model AgentConnection {
+  id             String    @id @default(uuid())
+  /// claude-code (see @poof/events agentKinds)
+  agent          String
+  /// subscription_token (later: api_key …)
+  authKind       String
+  label          String
+  secretId       String    @unique
+  /// True when the secret was created by Poof (deleted with the connection); false for the CDK-managed legacy secret
+  ownsSecret     Boolean   @default(true)
+  isDefault      Boolean   @default(false)
+  /// unverified | ok | error
+  status         String    @default("unverified")
+  statusDetail   String?
+  /// e.g. max / pro, from the agent's auth report
+  plan           String?
+  credentialSetAt DateTime
+  lastCheckedAt  DateTime?
+  lastUsedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  projects       Project[]
+  runs           Run[]
+
+  @@map("agent_connections")
 }

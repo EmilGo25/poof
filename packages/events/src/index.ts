@@ -6,9 +6,30 @@ import { z } from 'zod';
  * worker answers with a Server-Sent-Events stream of `RunEvent`s.
  */
 
-export const workerInvocationSchema = z.object({
+/** Coding agents the worker can drive. Add a kind here and an implementation in agents/factory. */
+export const agentKinds = ['claude-code'] as const;
+export type AgentKind = (typeof agentKinds)[number];
+
+/**
+ * Which agent to run, with which stored credential, under which limits. The credential itself
+ * never travels in the payload: only the Secrets Manager id, readable by the runtime role alone.
+ */
+export const agentSpecSchema = z.object({
+  kind: z.enum(agentKinds),
+  /** Secrets Manager id of the connection's credential (poof/<stage>/…). */
+  secretId: z.string().regex(/^poof\/[\w-]+\/[\w/-]+$/),
+  /** Per-project caps (§4 per-project policy). */
+  maxBudgetUsd: z.number().positive().max(1000).optional(),
+  maxTurns: z.number().int().positive().max(500).optional(),
+  /** Extra tool rules to deny, e.g. `Bash(psql:*)`; added to the worker's fixed deny list. */
+  disallowedTools: z.array(z.string().min(1).max(200)).max(50).optional(),
+});
+export type AgentSpec = z.infer<typeof agentSpecSchema>;
+
+const implementInvocationSchema = z.object({
   runId: z.string().uuid(),
   phase: z.literal('implement'),
+  agent: agentSpecSchema,
   prompt: z.string().min(1).max(20_000),
   repo: z.object({
     fullName: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
@@ -23,7 +44,18 @@ export const workerInvocationSchema = z.object({
   context: z.record(z.string(), z.unknown()).optional(),
   author: z.object({ name: z.string(), email: z.string() }),
 });
+
+/** Connection test: one minimal agent turn with no repository, to prove the credential works. */
+const checkInvocationSchema = z.object({
+  runId: z.string().uuid(),
+  phase: z.literal('check'),
+  agent: agentSpecSchema,
+});
+
+export const workerInvocationSchema = z.discriminatedUnion('phase', [implementInvocationSchema, checkInvocationSchema]);
 export type WorkerInvocation = z.infer<typeof workerInvocationSchema>;
+export type ImplementInvocation = z.infer<typeof implementInvocationSchema>;
+export type CheckInvocation = z.infer<typeof checkInvocationSchema>;
 
 const base = { ts: z.string() };
 
@@ -47,7 +79,7 @@ export const runEventSchema = z.discriminatedUnion('type', [
   z.object({
     ...base,
     type: z.literal('phase_result'),
-    outcome: z.enum(['pr_opened', 'no_changes', 'failed']),
+    outcome: z.enum(['pr_opened', 'no_changes', 'failed', 'check_ok']),
     summary: z.string(),
     pr: z.object({ number: z.number().int(), url: z.string() }).optional(),
     commitSha: z.string().optional(),
@@ -55,6 +87,19 @@ export const runEventSchema = z.discriminatedUnion('type', [
     verifyOk: z.boolean().optional(),
     costUsd: z.number().optional(),
     durationMs: z.number().optional(),
+  }),
+  /**
+   * How the agent authenticated, reported once per phase. Never contains the credential, the
+   * account email or the organization.
+   */
+  z.object({
+    ...base,
+    type: z.literal('auth'),
+    agent: z.string(),
+    /** True when billed to the owner's subscription (no API key, first-party provider). */
+    subscription: z.boolean(),
+    plan: z.string().optional(),
+    detail: z.string(),
   }),
   z.object({ ...base, type: z.literal('error'), message: z.string() }),
 ]);

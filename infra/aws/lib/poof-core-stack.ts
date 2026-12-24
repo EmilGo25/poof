@@ -121,6 +121,15 @@ export class PoofCoreStack extends Stack {
       removalPolicy: ephemeral ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN,
     });
     this.claudeToken.grantRead(this.runtimeRole);
+    // Agent connections (Settings → Connections): one secret per connection, created by the
+    // Poof API under poof/<stage>/agents/. The runtime may read them, never write or list.
+    this.runtimeRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadAgentConnectionSecrets',
+        actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret'],
+        resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:poof/${stage}/agents/*`],
+      }),
+    );
 
     if (props.factoryImageTag) {
       // Phase 1: the factory worker on AgentCore Runtime (§4.2). HTTP protocol: /ping + /invocations (SSE).
@@ -137,8 +146,8 @@ export class PoofCoreStack extends Stack {
         protocolConfiguration: 'HTTP',
         lifecycleConfiguration: { idleRuntimeSessionTimeout: 900, maxLifetime: 7200 },
         environmentVariables: {
-          // Non-secret configuration only; the token itself is fetched from Secrets Manager.
-          CLAUDE_TOKEN_SECRET_ID: this.claudeToken.secretArn,
+          // Non-secret configuration only. Credentials come from Secrets Manager, by the
+          // secret id each invocation names (the agent connection).
           WORKSPACE_DIR: '/tmp/poof-work',
         },
       });

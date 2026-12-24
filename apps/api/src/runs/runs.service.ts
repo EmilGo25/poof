@@ -11,6 +11,7 @@ import {
 import { createSseParser, event, type RunEvent, type RunEventInput, type WorkerInvocation } from '@poof/events';
 import type { PoofManifest } from '@poof/manifest';
 import { Subject, filter, type Observable } from 'rxjs';
+import { ConnectionsService } from '../agents/connections.service.js';
 import { GitHubService } from '../github/github.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -50,6 +51,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
   constructor(
     private readonly prisma: PrismaService,
     private readonly github: GitHubService,
+    private readonly connections: ConnectionsService,
     @Inject(WORKER_CLIENT) private readonly worker: WorkerClient,
   ) {}
 
@@ -85,6 +87,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
       include: {
         project: { select: { slug: true, name: true, icon: true, repoPath: true } },
         approvals: { orderBy: { createdAt: 'asc' } },
+        agentConnection: { select: { id: true, label: true, agent: true, plan: true } },
       },
     });
     if (!run) throw new NotFoundException();
@@ -105,9 +108,11 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
   async create(input: { projectSlug: string; prompt: string; origin?: string; context?: Record<string, unknown> }) {
     const project = await this.prisma.project.findUnique({ where: { slug: input.projectSlug } });
     if (!project) throw new NotFoundException(`No project "${input.projectSlug}"`);
+    const { connectionId } = await this.connections.resolveForProject(project.id);
     const run = await this.prisma.run.create({
       data: {
         projectId: project.id,
+        agentConnectionId: connectionId,
         origin: input.origin ?? 'shell',
         prompt: input.prompt,
         context: input.context as Prisma.InputJsonValue | undefined,
@@ -171,9 +176,14 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
       await this.transition(runId, 'implementing');
       await this.emit(runId, { type: 'status', step: 'starting', detail: 'requesting a factory worker' });
       const manifest = run.project.manifest as PoofManifest | null;
+      const { connectionId, spec } = await this.connections.resolveForProject(run.projectId);
+      if (connectionId !== run.agentConnectionId) {
+        await this.prisma.run.update({ where: { id: runId }, data: { agentConnectionId: connectionId } });
+      }
       const inv: WorkerInvocation = {
         runId,
         phase: 'implement',
+        agent: spec,
         prompt: run.prompt,
         repo: {
           fullName: run.project.repoPath,
@@ -189,6 +199,10 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
       for await (const chunk of this.worker.invoke(inv, abort.signal)) {
         for (const e of parse(chunk)) {
           await this.record(runId, e);
+          if (e.type === 'auth') {
+            await this.prisma.run.update({ where: { id: runId }, data: { authSubscription: e.subscription } });
+            await this.connections.recordUse(connectionId, e).catch(() => undefined);
+          }
           if (e.type === 'phase_result') {
             gotResult = true;
             await this.onPhaseResult(runId, e);

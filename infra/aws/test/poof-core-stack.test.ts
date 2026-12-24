@@ -82,8 +82,15 @@ describe('PoofCoreStack with a factory image', () => {
     expect(props.ProtocolConfiguration).toBe('HTTP');
     expect(JSON.stringify(props.AgentRuntimeArtifact)).toContain(':abc123');
     const env = props.EnvironmentVariables as Record<string, unknown>;
-    expect(Object.keys(env).sort()).toEqual(['CLAUDE_TOKEN_SECRET_ID', 'WORKSPACE_DIR']);
+    expect(Object.keys(env)).toEqual(['WORKSPACE_DIR']);
     t.resourceCountIs('AWS::BedrockAgentCore::RuntimeEndpoint', 1);
+  });
+
+  it('lets the runtime read only agent-connection secrets under poof/dev/agents/', () => {
+    const policies = JSON.stringify(t.findResources('AWS::IAM::Policy'));
+    expect(policies).toContain('ReadAgentConnectionSecrets');
+    expect(policies).toContain(':secret:poof/dev/agents/*');
+    expect(policies).not.toMatch(/secretsmanager:(PutSecretValue|CreateSecret|ListSecrets)/);
   });
 
   it('skips the runtime when no image tag is given', () => {

@@ -21,6 +21,7 @@ describe('workerInvocationSchema', () => {
   const valid = {
     runId: '6f1c1f3e-8a51-4b8e-9a8e-0d1f2a3b4c5d',
     phase: 'implement',
+    agent: { kind: 'claude-code', secretId: 'poof/dev/agents/abc-123', maxBudgetUsd: 5 },
     prompt: 'add a clear-all button',
     repo: { fullName: 'EmilGo25/form-filler', baseBranch: 'main', token: 'ghs_x' },
     branch: 'poof/6f1c1f3e',
@@ -31,6 +32,13 @@ describe('workerInvocationSchema', () => {
   });
   it('rejects branches outside poof/*', () => {
     expect(workerInvocationSchema.safeParse({ ...valid, branch: 'main' }).success).toBe(false);
+  });
+  it('only accepts known agents and Poof secret ids', () => {
+    expect(workerInvocationSchema.safeParse({ ...valid, agent: { ...valid.agent, kind: 'other' } }).success).toBe(false);
+    expect(workerInvocationSchema.safeParse({ ...valid, agent: { ...valid.agent, secretId: 'prod/db-password' } }).success).toBe(false);
+  });
+  it('accepts a connection check without a repo', () => {
+    expect(workerInvocationSchema.safeParse({ runId: valid.runId, phase: 'check', agent: valid.agent }).success).toBe(true);
   });
 });
 

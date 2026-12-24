@@ -154,3 +154,19 @@ Implementation decisions made while building phase 0:
 - **Exit criterion met:** prompt in the shell → merged PR on a real repo.
 - **Fix:** the worker image set `NODE_ENV=production`, and it leaked into repo commands. `npm ci` can then skip devDependencies, and Next.js warns about a non-standard NODE_ENV. Repo commands now run with `NODE_ENV` removed (`childEnv()`), and the image no longer sets it.
 - **Observed:** the agent fixes broken tooling it finds along the way (the lint script). That is useful, but it goes beyond the request. The PR summary calls it out, so the code gate catches it. Consider a "stay in scope" setting later.
+
+### Agent connections and per-project policy (2026-12-24)
+- The owner asked for real authentication and authorization for the coding agent. Options and trade-offs were discussed: guided sign-in, a connections manager, per-project authorization. The owner chose the recommendation: **pluggable agents + connections manager + per-project limits now, guided sign-in later**.
+- **D28, pluggable agents.**
+  - In the worker: a `CodingAgent` interface (`agents/factory/src/agents`), with Claude Code as its first implementation.
+  - In the API: an agent-kind registry describing each agent's sign-in methods.
+  - Other agents (Codex, Gemini) were explicitly not added yet.
+- **D29, connections.** Each connection is its own Secrets Manager secret (`poof/dev/agents/<id>`), created by the API. Postgres keeps only metadata: label, plan, status, set / tested / used dates.
+  - The runtime role can read those secrets but not write or list them.
+  - The invocation carries only the secret id.
+  - "Test" runs a `check` phase on the worker: one Claude Code turn with no tools and no repo. It reports whether the subscription is used and which plan.
+  - Delete schedules the secret for deletion with a 7-day recovery window. Revoking the token itself still happens on claude.ai.
+  - The phase-1 token was imported automatically as the default connection. Its CDK-managed secret is kept and marked as not owned by Poof.
+- **D30, per-project policy in the DB:** connection, max cost per run (the SDK's `maxBudgetUsd`, at API-price equivalent), max turns, and extra blocked tool rules. It deliberately isn't in `poof.yaml`, where the agent could raise its own limits through a PR.
+- **D31, guided sign-in deferred.** Claude subscriptions have no official third-party OAuth, so it would mean scripting the CLI's interactive `setup-token` flow, which is fragile. The benefit is also small, because the token is long-lived.
+- Runs now record which connection they used and whether they were billed to the subscription (`authSubscription`). The run page shows both.

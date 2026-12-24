@@ -14,15 +14,16 @@ import { HealthController } from './health/health.controller.js';
 import { RunsController } from './runs/runs.controller.js';
 import { RunsService } from './runs/runs.service.js';
 import { workerClientProvider } from './runs/worker.client.js';
-import { ClaudeTokenService } from './settings/claude-token.service.js';
-import { SettingsController } from './settings/settings.controller.js';
+import { ConnectionsController } from './agents/connections.controller.js';
+import { ConnectionsService } from './agents/connections.service.js';
+import { AwsSecretStore, SECRET_STORE } from './agents/secret-store.js';
 import { PrismaModule } from './prisma/prisma.module.js';
 import { ProjectsController } from './projects/projects.controller.js';
 import { ProjectsService } from './projects/projects.service.js';
 
 @Module({
   imports: [ConfigModule, PrismaModule],
-  controllers: [HealthController, SetupController, AuthController, ProjectsController, BedrockController, RunsController, SettingsController],
+  controllers: [HealthController, SetupController, AuthController, ProjectsController, BedrockController, RunsController, ConnectionsController],
   providers: [
     GitHubAppStore,
     GitHubService,
@@ -30,7 +31,8 @@ import { ProjectsService } from './projects/projects.service.js';
     ProjectsService,
     BedrockService,
     RunsService,
-    ClaudeTokenService,
+    ConnectionsService,
+    { provide: SECRET_STORE, useClass: AwsSecretStore },
     workerClientProvider,
     { provide: APP_GUARD, useClass: OwnerGuard },
     { provide: APP_FILTER, useClass: ErrorsFilter },

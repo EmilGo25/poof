@@ -1,5 +1,6 @@
 import { event, toSse, workerInvocationSchema } from '@poof/events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { check } from './check.js';
 import { implement } from './implement.js';
 
 /**
@@ -38,9 +39,9 @@ async function invocations(req: IncomingMessage, res: ServerResponse): Promise<v
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
   const keepAlive = setInterval(() => res.write(': keep-alive\n\n'), 15_000);
   const inv = parsed.data;
-  console.log(JSON.stringify({ msg: 'run started', runId: inv.runId, repo: inv.repo.fullName }));
+  console.log(JSON.stringify({ msg: 'run started', runId: inv.runId, phase: inv.phase, agent: inv.agent.kind }));
   try {
-    for await (const e of implement(inv)) {
+    for await (const e of inv.phase === 'implement' ? implement(inv) : check(inv)) {
       res.write(toSse(e));
       if (e.type === 'phase_result') console.log(JSON.stringify({ msg: 'run finished', runId: inv.runId, outcome: e.outcome }));
     }

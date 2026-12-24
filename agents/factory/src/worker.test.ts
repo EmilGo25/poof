@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { childEnv, redact, sh } from './exec.js';
-import { describeAuth, eventsFromMessage, summarizeToolUse } from './implement.js';
+import { BASE_DISALLOWED, describeAuth, eventsFromMessage, summarizeToolUse } from './agents/claude-code.js';
+import { getAgent } from './agents/index.js';
 import { detectVerifyCommand, installCommand } from './verify.js';
 
 describe('detectVerifyCommand', () => {
@@ -81,5 +82,13 @@ describe('describeAuth', () => {
   it('never includes the account email', () => {
     const a = describeAuth('none', { subscriptionType: 'pro', email: 'x@example.com' } as never);
     expect(a.detail).not.toContain('@');
+  });
+});
+
+describe('agent registry', () => {
+  it('resolves Claude Code and keeps the push/remote deny rules', () => {
+    expect(getAgent('claude-code').kind).toBe('claude-code');
+    expect(BASE_DISALLOWED).toEqual(expect.arrayContaining(['Bash(git push:*)', 'Bash(git remote:*)']));
+    expect(() => getAgent('nope' as never)).toThrow(/Unknown coding agent/);
   });
 });
