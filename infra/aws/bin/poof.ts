@@ -9,11 +9,20 @@ const stage = (app.node.tryGetContext('stage') ?? 'dev') as 'dev' | 'prod';
 const tagFile = new URL(`../.factory-image-tag.${stage}`, import.meta.url);
 const factoryImageTag: string | undefined =
   app.node.tryGetContext('factoryImageTag') ?? (existsSync(tagFile) ? readFileSync(tagFile, 'utf8').trim() : undefined);
+const read = (name: string) => {
+  const f = new URL(`../${name}`, import.meta.url);
+  return existsSync(f) ? readFileSync(f, 'utf8').trim() : undefined;
+};
+// The EC2 host (D34): on unless -c host=false. Its AMI is pinned on first deploy (scripts/deploy-host.sh).
+const host = app.node.tryGetContext('host') === 'false' ? undefined : { amiId: read(`.host-ami.${stage}`) };
 
 // All Regional resources live in the AWS project's Region (D22); other Regions are denied by SCP.
 new PoofCoreStack(app, `PoofCore-${stage}`, {
   stage,
   factoryImageTag,
+  host,
+  // Pushes to this repo's deploy branch may deploy (D35).
+  githubDeploy: { repo: app.node.tryGetContext('githubRepo') ?? 'EmilGo25/poof', branch: 'main' },
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: 'eu-north-1' },
   terminationProtection: stage === 'prod',
 });

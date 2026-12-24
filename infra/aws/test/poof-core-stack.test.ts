@@ -96,15 +96,116 @@ describe('PoofCoreStack with a factory image', () => {
     expect(policies).not.toMatch(/secretsmanager:(PutSecretValue|CreateSecret|ListSecrets)/);
   });
 
-  it('gives the hosted API user only Poof-scoped permissions and no access key', () => {
-    t.hasResourceProperties('AWS::IAM::User', { UserName: 'poof-render-dev' });
+  it('has no IAM users or access keys (the host uses its instance role)', () => {
+    t.resourceCountIs('AWS::IAM::User', 0);
     t.resourceCountIs('AWS::IAM::AccessKey', 0);
-    const policies = policiesOf('Users');
-    expect(policies).toContain('ManageAgentConnectionSecrets');
-    expect(policies).not.toMatch(/"Action":"\*"|"Resource":"\*"|secretsmanager:\*|iam:/);
   });
 
   it('skips the runtime when no image tag is given', () => {
     template.resourceCountIs('AWS::BedrockAgentCore::Runtime', 0);
+  });
+});
+
+describe('PoofCoreStack with the EC2 host', () => {
+  const t = Template.fromStack(
+    new PoofCoreStack(new App(), 'WithHost', {
+      stage: 'dev',
+      factoryImageTag: 'abc123',
+      host: { amiId: 'ami-12345678' },
+      env: { account: '111111111111', region: 'eu-north-1' },
+    }),
+  );
+  const roleStatements = () =>
+    JSON.stringify(
+      Object.values(t.findResources('AWS::IAM::Policy')).filter((p) =>
+        JSON.stringify(p).includes('HostHostRole'),
+      ),
+    );
+
+  it('runs a t4g.small with IMDSv2 (hop limit 2 for containers), encrypted disk and no key pair', () => {
+    t.hasResourceProperties('AWS::EC2::Instance', {
+      InstanceType: 't4g.small',
+      ImageId: 'ami-12345678',
+      MetadataOptions: { HttpTokens: 'required', HttpPutResponseHopLimit: 2 },
+      BlockDeviceMappings: [Match.objectLike({ Ebs: Match.objectLike({ Encrypted: true, VolumeType: 'gp3' }) })],
+    });
+    const [instance] = Object.values(t.findResources('AWS::EC2::Instance'));
+    expect(JSON.stringify(instance)).not.toContain('KeyName');
+  });
+
+  it('allows inbound HTTP only from CloudFront, and no SSH', () => {
+    const group = JSON.stringify(Object.values(t.findResources('AWS::EC2::SecurityGroup')));
+    expect(group).not.toContain('SecurityGroupIngress');
+    const ingress = Object.values(t.findResources('AWS::EC2::SecurityGroupIngress')).map(
+      (r) => (r as { Properties: Record<string, unknown> }).Properties,
+    );
+    expect(ingress).toHaveLength(1);
+    expect(ingress[0]).toMatchObject({ FromPort: 80, ToPort: 80, IpProtocol: 'tcp' });
+    expect(ingress[0].SourcePrefixListId).toBeDefined();
+    expect(ingress[0].CidrIp).toBeUndefined();
+  });
+
+  it('puts CloudFront in front with HTTPS redirect, no caching and the secret origin header', () => {
+    t.hasResourceProperties('AWS::CloudFront::Distribution', {
+      DistributionConfig: Match.objectLike({
+        DefaultCacheBehavior: Match.objectLike({ ViewerProtocolPolicy: 'redirect-to-https' }),
+        Origins: [Match.objectLike({ OriginCustomHeaders: [Match.objectLike({ HeaderName: 'X-Poof-Origin' })] })],
+      }),
+    });
+  });
+
+  it("gives the host role the hosted API's scoped permissions and nothing broad", () => {
+    const policies = roleStatements();
+    expect(policies).toContain('ManageAgentConnectionSecrets');
+    expect(policies).toContain('InvokeFactoryRuntime');
+    expect(policies).toContain(':parameter/poof/dev/host/*');
+    // ecr:GetAuthorizationToken only exists with Resource "*"; nothing else may be unscoped.
+    const unscoped = policies.replace('{"Action":"ecr:GetAuthorizationToken","Effect":"Allow","Resource":"*"}', '');
+    expect(unscoped).not.toMatch(/"Action":"\*"|"Resource":"\*"|secretsmanager:\*|iam:|"s3:List\*"/);
+  });
+
+  it('keeps database backups private, encrypted and expiring after 30 days', () => {
+    t.hasResourceProperties('AWS::S3::Bucket', {
+      LifecycleConfiguration: { Rules: [Match.objectLike({ Prefix: 'postgres/', ExpirationInDays: 30 })] },
+    });
+  });
+});
+
+describe('PoofCoreStack with the GitHub deploy role', () => {
+  const t = Template.fromStack(
+    new PoofCoreStack(new App(), 'WithDeploy', {
+      stage: 'dev',
+      host: { amiId: 'ami-12345678' },
+      githubDeploy: { repo: 'someone/poof', branch: 'main' },
+      env: { account: '111111111111', region: 'eu-north-1' },
+    }),
+  );
+  const role = () =>
+    Object.values(t.findResources('AWS::IAM::Role')).find((r) => JSON.stringify(r).includes('poof-github-deploy-dev')) as {
+      Properties: { AssumeRolePolicyDocument: unknown };
+    };
+  const policy = () =>
+    JSON.stringify(Object.values(t.findResources('AWS::IAM::Policy')).filter((p) => JSON.stringify(p).includes('GithubDeployRole')));
+
+  it('trusts only pushes to main of the given repo via GitHub OIDC', () => {
+    t.resourceCountIs('AWS::IAM::OIDCProvider', 1);
+    const trust = JSON.stringify(role().Properties.AssumeRolePolicyDocument);
+    expect(trust).toContain('"token.actions.githubusercontent.com:sub":"repo:someone/poof:ref:refs/heads/main"');
+    expect(trust).toContain('"token.actions.githubusercontent.com:aud":"sts.amazonaws.com"');
+    expect(trust).toContain('StringEquals');
+    expect(trust).not.toContain('StringLike');
+  });
+
+  it('can only push Poof images, write release params and run commands on the host', () => {
+    const p = policy();
+    expect(p).toContain('repository/poof-api-dev');
+    expect(p).toContain('parameter/poof/dev/host/release');
+    expect(p).toContain('document/AWS-RunShellScript');
+    expect(p).not.toMatch(/"iam:|"secretsmanager:|"ecr:\*"|"ssm:\*"|"s3:\*"/);
+    // Only read-only/list actions without resource-level support may use "*".
+    const statements = JSON.parse(p)[0].Properties.PolicyDocument.Statement as { Action: string | string[]; Resource: unknown }[];
+    for (const s of statements.filter((s) => s.Resource === '*')) {
+      for (const a of [s.Action].flat()) expect(a).toMatch(/^(ecr:GetAuthorizationToken|ec2:Describe|ssm:Describe|ssm:GetCommandInvocation)/);
+    }
   });
 });

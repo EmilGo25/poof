@@ -1,0 +1,14 @@
+# Only CloudFront may reach the app: it adds X-Poof-Origin with a secret value (from Secrets
+# Manager). The security group also allows only CloudFront's address ranges.
+:80 {
+	@cloudfront header X-Poof-Origin "__ORIGIN_SECRET__"
+	handle @cloudfront {
+		# flush_interval -1: stream SSE (live run events) without buffering.
+		reverse_proxy shell:3000 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond "Forbidden" 403
+	}
+}

@@ -70,7 +70,12 @@ export class RunsController {
           replayed = true;
         })
         .catch((e) => sub.error(e));
-      return () => live.unsubscribe();
+      // Heartbeat: proxies (CloudFront, Caddy) close streams that stay silent too long.
+      const ping = setInterval(() => sub.next({ type: 'ping', data: '' }), 20_000);
+      return () => {
+        clearInterval(ping);
+        live.unsubscribe();
+      };
     });
   }
 }

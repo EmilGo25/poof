@@ -200,3 +200,36 @@ Implementation decisions made while building phase 0:
   - Options to close it later: run repo commands as a separate user with the metadata address blocked (needs root or NET_ADMIN at container start, unclear if AgentCore allows it), VPC mode with egress control, or narrowing the role to only the secret of the run's connection.
 - Connection check after the deploy: the auth line now correctly reads "Claude subscription (plan not reported)"; cost equivalent $0.03.
 - Recommended next: an independent review that doesn't start from these conclusions.
+
+### Poof moves from Render to AWS EC2 (2026-12-24)
+- The owner asked why use Render if it runs on AWS anyway, and whether AWS would be cheaper. Research (eu-north-1 prices from Lightsail's API and AWS's public EC2 price file):
+  - Render ≈ $20/mo (2 Starter services + Basic Postgres) and needs a long-lived AWS key.
+  - One EC2 t4g.small with everything in Docker + CloudFront ≈ $18/mo, no key (instance role).
+  - Lightsail ≈ $29/mo; ECS Fargate + ALB + RDS ≈ $45–50/mo; Amplify + Lambda would need the orchestrator redesigned.
+  - App Runner is not available in eu-north-1.
+- **The owner chose the single EC2 server. D34**, supersedes D32:
+  - Caddy, shell, API and Postgres 17 run in Docker on a t4g.small with a pinned AL2023 AMI.
+  - CloudFront in front gives HTTPS on `*.cloudfront.net`. The origin accepts only CloudFront's prefix list plus a secret header.
+  - No SSH: Session Manager only. IMDSv2 with hop limit 2, so containers can use the role.
+  - Config comes from SSM and Secrets Manager at boot. Releases are immutable ECR tags, rolled out with SSM Run Command (`scripts/deploy-host.sh`).
+  - Daily `pg_dump` to S3 (30 days). dnf-automatic installs security updates.
+- The Render IAM user was removed (it had no access keys); the instance role carries the same statements. This closes the "long-lived AWS key" risk from the security review.
+- Built and checked locally before deploying:
+  - Dockerfiles for the API and shell.
+  - The whole stack running locally: no or wrong origin header → 403; shell, API health through the proxy, setup → 404, CSP and HSTS all correct.
+- Fixes found on the way:
+  - Prisma's generated client imported `.ts` files when `tsconfig.json` wasn't present at generate time; the import extension is now pinned in the schema.
+  - The run SSE stream now sends a heartbeat every 20 s, so CloudFront (60 s idle timeout) and other proxies keep it open.
+  - The container runner compares image IDs, not tags.
+
+### CI/CD for Poof (2026-12-24)
+- There was no CI and no CD: deploys were `scripts/deploy-host.sh` run by hand. The owner chose:
+  - **create `main`** from phase-1 as the default branch; merging to `main` deploys;
+  - **fully automatic** deploys after CI passes, no approval step.
+- **D35:**
+  - `.github/workflows/ci-cd.yml` runs typecheck, lint, unit tests and API e2e on every PR and push. PRs also build the three ARM images.
+  - Pushes to `main` deploy on an ARM runner: the factory image only when its code changed, then `deploy-host.sh`.
+  - GitHub OIDC → role `poof-github-deploy-dev`, trusted only for pushes to `main` of the Poof repo. No AWS keys in GitHub.
+- **Found while preparing it:** the pinned host AMI and the factory image tag lived only in gitignored local files. A deploy from CI would have deleted the factory runtime and replaced the host, losing its database. Both now live in SSM (`/poof/<stage>/deploy/`) and are mirrored into the local files before `cdk deploy`.
+- `cdk.context.json` stays gitignored (its lookup keys contain the account ID); CI does the prefix-list lookup through the CDK lookup role.
+- The deploy role can change anything the stack can, so branch protection on `main` is part of the security boundary.

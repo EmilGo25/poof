@@ -5,12 +5,18 @@ import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import type { Construct } from 'constructs';
+import { GithubDeploy } from './github-deploy.js';
+import { PoofHost } from './host.js';
 
 export interface PoofCoreStackProps extends StackProps {
   /** dev now; prod becomes a second AWS project at the hosted phase (D13). */
   stage: 'dev' | 'prod';
   /** Tag of the factory worker image in ECR. The runtime is created only once an image exists. */
   factoryImageTag?: string;
+  /** The EC2 host (D34); omitted in tests that don't need it. */
+  host?: { amiId?: string };
+  /** GitHub Actions deploy role (D35); omitted in tests that don't need it. */
+  githubDeploy?: { repo: string; branch: string };
 }
 
 /**
@@ -25,6 +31,8 @@ export class PoofCoreStack extends Stack {
   readonly factoryRepo: ecr.Repository;
   readonly runtimeRole: iam.Role;
   readonly claudeToken: secretsmanager.Secret;
+  /** Set when the factory runtime is deployed. */
+  factoryRuntimeArn?: string;
 
   constructor(scope: Construct, id: string, props: PoofCoreStackProps) {
     super(scope, id, props);
@@ -158,54 +166,63 @@ export class PoofCoreStack extends Stack {
         name: 'live',
         description: 'Always points at the latest factory runtime version',
       });
+      this.factoryRuntimeArn = runtime.attrAgentRuntimeArn;
       new CfnOutput(this, 'FactoryRuntimeArn', { value: runtime.attrAgentRuntimeArn });
       new CfnOutput(this, 'FactoryEndpointName', { value: endpoint.name });
     }
 
-    // The hosted Poof API (Render) has no AWS sign-in, so it uses this user's access key.
-    // The key itself is created by the owner in the console and stored only in Render.
-    // Least privilege: Poof's own secrets, invoking the factory runtime, and the Bedrock check.
-    const hostedApi = new iam.User(this, 'HostedApiUser', { userName: `poof-render-${stage}` });
+    // AWS permissions of the hosted Poof API (D34: the EC2 host's role). Least privilege: Poof's
+    // own agent secrets, invoking the factory runtime, and the Bedrock status check.
     const agentSecrets = `arn:aws:secretsmanager:${this.region}:${this.account}:secret:poof/${stage}/agents/*`;
-    hostedApi.addToPolicy(
-      new iam.PolicyStatement({
-        sid: 'ManageAgentConnectionSecrets',
-        actions: [
-          'secretsmanager:CreateSecret',
-          'secretsmanager:PutSecretValue',
-          'secretsmanager:GetSecretValue',
-          'secretsmanager:DescribeSecret',
-          'secretsmanager:DeleteSecret',
-          'secretsmanager:TagResource',
-        ],
-        resources: [agentSecrets],
-      }),
-    );
-    hostedApi.addToPolicy(
-      new iam.PolicyStatement({
-        sid: 'LegacyClaudeTokenSecret',
-        actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret', 'secretsmanager:PutSecretValue'],
-        resources: [this.claudeToken.secretArn],
-      }),
-    );
-    hostedApi.addToPolicy(
-      new iam.PolicyStatement({
-        sid: 'InvokeFactoryRuntime',
-        actions: ['bedrock-agentcore:InvokeAgentRuntime'],
-        resources: [`arn:aws:bedrock-agentcore:${this.region}:${this.account}:runtime/poof_factory_${stage}-*`],
-      }),
-    );
-    hostedApi.addToPolicy(
-      new iam.PolicyStatement({
-        sid: 'BedrockChatCheck',
-        actions: ['bedrock:InvokeModel'],
-        resources: [
-          `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/eu.anthropic.*`,
-          'arn:aws:bedrock:*::foundation-model/anthropic.*',
-        ],
-      }),
-    );
-    new CfnOutput(this, 'HostedApiUserName', { value: hostedApi.userName });
+    const grantApi = (principal: iam.IGrantable) => {
+      const statements = [
+        new iam.PolicyStatement({
+          sid: 'ManageAgentConnectionSecrets',
+          actions: [
+            'secretsmanager:CreateSecret',
+            'secretsmanager:PutSecretValue',
+            'secretsmanager:GetSecretValue',
+            'secretsmanager:DescribeSecret',
+            'secretsmanager:DeleteSecret',
+            'secretsmanager:TagResource',
+          ],
+          resources: [agentSecrets],
+        }),
+        new iam.PolicyStatement({
+          sid: 'LegacyClaudeTokenSecret',
+          actions: ['secretsmanager:GetSecretValue', 'secretsmanager:DescribeSecret', 'secretsmanager:PutSecretValue'],
+          resources: [this.claudeToken.secretArn],
+        }),
+        new iam.PolicyStatement({
+          sid: 'InvokeFactoryRuntime',
+          actions: ['bedrock-agentcore:InvokeAgentRuntime'],
+          resources: [`arn:aws:bedrock-agentcore:${this.region}:${this.account}:runtime/poof_factory_${stage}-*`],
+        }),
+        new iam.PolicyStatement({
+          sid: 'BedrockChatCheck',
+          actions: ['bedrock:InvokeModel'],
+          resources: [
+            `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/eu.anthropic.*`,
+            'arn:aws:bedrock:*::foundation-model/anthropic.*',
+          ],
+        }),
+      ];
+      for (const st of statements) principal.grantPrincipal.addToPrincipalPolicy(st);
+    };
+
+    let host: PoofHost | undefined;
+    if (props.host) {
+      host = new PoofHost(this, 'Host', {
+        stage,
+        grantApi,
+        factoryRuntimeArn: this.factoryRuntimeArn,
+        amiId: props.host.amiId,
+      });
+    }
+
+    if (props.githubDeploy) {
+      new GithubDeploy(this, 'GithubDeploy', { stage, ...props.githubDeploy, hostInstanceArn: host?.instanceArn });
+    }
 
     new CfnOutput(this, 'ClaudeTokenSecretArn', { value: this.claudeToken.secretArn });
     new CfnOutput(this, 'ArtifactsBucketName', { value: this.artifacts.bucketName });

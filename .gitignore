@@ -16,4 +16,6 @@ __pycache__/
 apps/api/src/generated/
 *.tsbuildinfo
 infra/aws/.factory-image-tag.*
+infra/aws/.host-ami.*
 infra/aws/outputs.*.json
+infra/aws/cdk.context.json

@@ -1,0 +1,113 @@
+# CI on every pull request and push; CD to the EC2 host on pushes to main (D35).
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # prisma generate (npm postinstall) needs a URL; it doesn't connect.
+  DATABASE_URL: postgresql://poof:poof@localhost:5433/poof_test
+  NEXT_TELEMETRY_DISABLED: '1'
+
+jobs:
+  test:
+    name: Typecheck, lint, test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: poof
+          POSTGRES_PASSWORD: poof
+          POSTGRES_DB: poof_test
+        ports: ['5433:5432']
+        options: >-
+          --health-cmd "pg_isready -U poof" --health-interval 2s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - name: Build shared packages
+        run: npm run build -w @poof/manifest -w @poof/events
+      - run: npm run typecheck
+      - name: Lint
+        run: npm run lint -w @poof/api -w @poof/shell
+      - name: Unit tests
+        run: npm test
+      - name: API e2e tests
+        run: npm run test:e2e
+        env:
+          POOF_TEST_DB_EXTERNAL: '1'
+
+  images:
+    name: Build images
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Build API, shell and factory images (not pushed)
+        run: |
+          for f in apps/api/Dockerfile apps/shell/Dockerfile agents/factory/Dockerfile; do
+            docker buildx build --platform linux/arm64 -f "$f" . --quiet
+          done
+
+  deploy:
+    name: Deploy to AWS
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    # One deploy at a time; a newer push waits instead of cancelling a rollout halfway.
+    concurrency:
+      group: deploy-dev
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC → short-lived AWS credentials; no keys stored
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          mask-aws-account-id: true
+      - uses: docker/setup-buildx-action@v3
+      - name: Did the factory worker change?
+        id: factory
+        run: |
+          before='${{ github.event.before }}'
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! git cat-file -e "$before^{commit}" 2>/dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$before" HEAD -- agents/factory packages/events; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Push factory worker image
+        if: steps.factory.outputs.changed == 'true'
+        run: SKIP_INFRA=1 scripts/deploy-factory.sh dev
+      - name: Deploy infra + release to the host
+        run: scripts/deploy-host.sh dev
