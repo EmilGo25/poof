@@ -6,6 +6,13 @@ export interface GithubDeployProps {
   stage: 'dev' | 'prod';
   /** owner/name of the GitHub repo allowed to deploy. */
   repo: string;
+  /**
+   * GitHub's numeric owner and repo ids. Repos created after 2026-07-15 get OIDC tokens with an
+   * immutable subject, `repo:OWNER@OWNER_ID/REPO@REPO_ID:...`, which can't be matched by a renamed
+   * or re-registered repo. Passed in at deploy time (never stored in the repo).
+   */
+  ownerId: string;
+  repoId: string;
   /** Only workflows running on this branch may assume the role. */
   branch: string;
   /** The EC2 host the workflow rolls releases out to (SSM Run Command). */
@@ -24,6 +31,8 @@ export class GithubDeploy extends Construct {
   constructor(scope: Construct, id: string, props: GithubDeployProps) {
     super(scope, id);
     const { stage } = props;
+    const [owner, name] = props.repo.split('/');
+    if (!/^\d+$/.test(props.ownerId) || !/^\d+$/.test(props.repoId)) throw new Error('GitHub owner/repo ids must be numeric');
     const stack = Stack.of(this);
     const arn = (service: string, resource: string) => `arn:aws:${service}:${stack.region}:${stack.account}:${resource}`;
 
@@ -39,7 +48,7 @@ export class GithubDeploy extends Construct {
       assumedBy: new iam.WebIdentityPrincipal(provider.oidcProviderArn, {
         StringEquals: {
           'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
-          'token.actions.githubusercontent.com:sub': `repo:${props.repo}:ref:refs/heads/${props.branch}`,
+          'token.actions.githubusercontent.com:sub': `repo:${owner}@${props.ownerId}/${name}@${props.repoId}:ref:refs/heads/${props.branch}`,
         },
       }),
     });

@@ -33,3 +33,13 @@ pin_deploy_value() {
   fi
   printf '%s\n' "$value" > "$file"
 }
+
+# GitHub's numeric ids for the deploy role's trust policy (infra/aws/bin/poof.ts). The Actions
+# runner sets them; locally they come from GitHub's public API. Not secret, but kept out of the repo.
+if [ -z "${GITHUB_REPOSITORY_ID:-}" ] || [ -z "${GITHUB_REPOSITORY_OWNER_ID:-}" ]; then
+  _repo_json="$(curl -fsS "https://api.github.com/repos/${POOF_GITHUB_REPO:-EmilGo25/poof}")" \
+    || { echo "couldn't read the repo's ids from api.github.com" >&2; exit 1; }
+  GITHUB_REPOSITORY_ID="$(printf '%s' "$_repo_json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')"
+  GITHUB_REPOSITORY_OWNER_ID="$(printf '%s' "$_repo_json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["owner"]["id"])')"
+  export GITHUB_REPOSITORY_ID GITHUB_REPOSITORY_OWNER_ID
+fi

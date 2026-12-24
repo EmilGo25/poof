@@ -176,7 +176,7 @@ describe('PoofCoreStack with the GitHub deploy role', () => {
     new PoofCoreStack(new App(), 'WithDeploy', {
       stage: 'dev',
       host: { amiId: 'ami-12345678' },
-      githubDeploy: { repo: 'someone/poof', branch: 'main' },
+      githubDeploy: { repo: 'someone/poof', branch: 'main', ownerId: '123', repoId: '456' },
       env: { account: '111111111111', region: 'eu-north-1' },
     }),
   );
@@ -190,7 +190,7 @@ describe('PoofCoreStack with the GitHub deploy role', () => {
   it('trusts only pushes to main of the given repo via GitHub OIDC', () => {
     t.resourceCountIs('AWS::IAM::OIDCProvider', 1);
     const trust = JSON.stringify(role().Properties.AssumeRolePolicyDocument);
-    expect(trust).toContain('"token.actions.githubusercontent.com:sub":"repo:someone/poof:ref:refs/heads/main"');
+    expect(trust).toContain('"token.actions.githubusercontent.com:sub":"repo:someone@123/poof@456:ref:refs/heads/main"');
     expect(trust).toContain('"token.actions.githubusercontent.com:aud":"sts.amazonaws.com"');
     expect(trust).toContain('StringEquals');
     expect(trust).not.toContain('StringLike');
