@@ -1,0 +1,20 @@
+# Poof's own Postgres. Host port 5433 so it doesn't clash with projects that use 5432.
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: poof-postgres
+    environment:
+      POSTGRES_USER: poof
+      POSTGRES_PASSWORD: poof
+      POSTGRES_DB: poof
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - poof-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U poof"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+volumes:
+  poof-pg:

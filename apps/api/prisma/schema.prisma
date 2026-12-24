@@ -1,0 +1,56 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// A browser session of the owner (D1, D9). `id` is the SHA-256 of the cookie value.
+model Session {
+  id           String   @id
+  githubUserId Int
+  githubLogin  String
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime
+
+  @@map("sessions")
+}
+
+/// A registered existing repository (D11).
+model Project {
+  id             String        @id @default(uuid())
+  slug           String        @unique
+  name           String
+  icon           String?
+  repoProvider   String        @default("github")
+  repoPath       String        @unique
+  defaultBranch  String        @default("main")
+  /// Parsed poof.yaml, when the repo has a valid one.
+  manifest       Json?
+  manifestErrors String[]      @default([])
+  /// pending | open | merged — the bootstrap run (§4.4).
+  bootstrapState String        @default("pending")
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  environments   Environment[]
+
+  @@map("projects")
+}
+
+/// A local instance of a project (D2', D5, D21).
+model Environment {
+  id         String  @id @default(uuid())
+  projectId  String
+  project    Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// prod | qa
+  name       String
+  port       Int     @unique
+  healthPath String  @default("/")
+  liveSha    String?
+
+  @@unique([projectId, name])
+  @@map("environments")
+}

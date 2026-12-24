@@ -1,0 +1,24 @@
+{
+  "name": "@poof/infra-aws",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "synth": "cdk synth --strict",
+    "diff": "cdk diff",
+    "deploy": "cdk deploy --all",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "2.279.0",
+    "constructs": "^10.4.2"
+  },
+  "devDependencies": {
+    "aws-cdk": "2.1152.0",
+    "tsx": "^4.23.16",
+    "typescript": "^6.0.2",
+    "vitest": "^5.1.2",
+    "@types/node": "^24.0.0"
+  }
+}

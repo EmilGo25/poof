@@ -13,3 +13,5 @@ cdk.out/
 .turbo/
 __pycache__/
 .venv/
+apps/api/src/generated/
+*.tsbuildinfo

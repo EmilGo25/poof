@@ -93,3 +93,30 @@ Flagged a policy risk: Anthropic expects subscription auth to be *individual use
 ### Process
 - **D23 — Keep this journal.** Every decision is appended here with its date and rationale. `docs/SYSTEM_DESIGN.md` is updated when a decision changes the design.
 - **Phase 0 started** on branch `phase-0`.
+
+### Phase 0 build (2026-12-24)
+Implementation decisions made while building phase 0:
+- **Toolchain versions** (newer than the agent's training data, so taken from the official generators):
+  - Next.js 16.5 with Cache Components, React 19.3, Tailwind 4.
+  - shadcn/ui in its `base-nova` style, which uses Base UI and the `cn` package.
+  - NestJS 12 (ESM only).
+  - **Prisma pinned to 7.10.1.** The Prisma CLI is at 8.0.1 but `@prisma/client` is still 7.10.1, so the two are pinned together. It uses `prisma.config.ts` and the `@prisma/adapter-pg` driver adapter.
+  - npm 11's `allowScripts`: approved only `prisma`, `@prisma/engines` and `esbuild`. Denied `fsevents` (it ships prebuilt).
+- **Removed NestJS Observe** from the Nest scaffold. It sends telemetry to an external service, and the design uses AgentCore Observability and OTel.
+- **Poof's Postgres listens on host port 5433**, so it doesn't clash with projects that use 5432 in their own compose files (e.g. blindbench).
+- **The GitHub App is created with GitHub's app-manifest flow** (`/setup/github-app`): one click instead of manual app settings.
+  - Credentials go in `~/.poof/github-app.json` (mode 600).
+  - Permissions: metadata read, contents write, pull requests write, checks, statuses and actions read.
+  - Webhooks are inactive (localhost, D2′).
+  - The owner is identified by `POOF_OWNER_GITHUB_LOGIN`.
+- **No Octokit.** A thin `fetch`-based GitHub client signs app JWTs (RS256) with `node:crypto`, mints installation tokens (cached until 5 min before expiry) and reads files.
+- **Sessions:** an opaque random token in the `__poof_sid` cookie (HttpOnly, SameSite=Lax). Only its SHA-256 is stored in Postgres, with a 30-day TTL. OAuth redirects are CSRF-protected with a state cookie compared in constant time.
+- **The API binds to 127.0.0.1 only.** CORS allows only the shell origin, with credentials.
+- **Project registration** reads `poof.yaml` from the repo if present: its ports and icon are used and the project is marked bootstrapped. Otherwise ports are allocated from 3010/3011 in steps of 10, and the bootstrap state is `pending`.
+- **API e2e tests use a separate `poof_test` database** (created if missing, then `prisma migrate deploy`). Prisma refuses `migrate reset` when an AI agent runs it, which is a good guard, so the tests are non-destructive.
+- **AWS (CDK):**
+  - Bootstrapped `aws://098859529743/eu-north-1` and deployed **`PoofCore-dev`**: an artifacts S3 bucket (TLS-only, no public access, 90-day expiry on `runs/`), the ECR repo `poof-factory-dev` (immutable tags, scan on push), and the IAM role `poof-agent-runtime-dev`.
+  - The role can be assumed only by `bedrock-agentcore.amazonaws.com` from this account and Region. It can call Bedrock only for `eu.anthropic.*` inference profiles.
+  - The AgentCore runtimes themselves come in phase 1, once the worker image exists.
+  - No AWS Budgets resource: the project's spend limit is managed in AWS Settings.
+- **Open item:** calling Bedrock currently returns *"Your account is currently being verified"* (new AWS project). Retry later. Phase 1's chat isn't affected yet.
