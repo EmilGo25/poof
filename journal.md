@@ -254,3 +254,11 @@ Implementation decisions made while building phase 0:
 - **Caught by `cdk diff` before shipping:** setting `DeleteOnTermination: false` in the instance's block device mapping showed the host as "may be replaced", which would lose the database. The disk setting moved to `deploy-host.sh` (EC2 `modify-instance-attribute`, idempotent, with retries for IAM propagation). The rerun diff showed only an in-place change to termination protection.
 - Container health checks were verified locally: API, shell and Postgres all reported healthy.
 - **First alarms deploy failed after a successful `cdk deploy`:** `UnauthorizedOperation` for `ec2:ModifyInstanceAttribute` on the root **volume** ARN. Changing `DeleteOnTermination` is authorized against the attached volume too, and the deploy role only had the instance. (My IAM simulation pointed at an SCP, but it only evaluated the instance ARN; the owner's log showed the real denial.) The script stopped before building, so nothing was released. Fix: the setting persists on the instance, so the owner applies it once locally; CI only checks it and warns. The unused deploy-role permission was removed rather than widened to volumes, whose id CDK doesn't know.
+
+### deploy-to-aws skill (2026-12-24)
+- The owner asked for a Publish feature for registered repos, and for a skill that captures the path from an empty AWS project to a deployed service. They chose: **skill first, then Publish**, and **no domain for now** (each published project gets its own CloudFront address).
+- `.claude/skills/deploy-to-aws/`:
+  - `SKILL.md`: the phases (AWS access, CDK, images, host, deploy script, CI/CD, alarms). It points to this repo's files as the reference implementation, so nothing is duplicated.
+  - `references/troubleshooting.md`: every failure hit while hosting Poof (symptom, cause, check, fix) and a debugging order.
+  - `templates/Dockerfile.node`.
+- A "Make a repo deployable" section is the only part meant for the factory agent: repo changes through a PR, no AWS access. Poof's control plane keeps the build and deploy.
