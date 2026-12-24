@@ -27,6 +27,26 @@ export function summarizeToolUse(name: string, input: Record<string, unknown>): 
   return clip(s.replace(/\s+/g, ' ').trim(), 200);
 }
 
+/**
+ * One-line description of how Claude Code authenticated, for the run log. Never includes the
+ * account email or organization. `subscription` is true only for a claude.ai subscription login
+ * on the first-party API with no API key in use.
+ */
+export function describeAuth(
+  apiKeySource: string,
+  account: { subscriptionType?: string; tokenSource?: string; apiProvider?: string },
+): { subscription: boolean; detail: string } {
+  const provider = account.apiProvider ?? 'firstParty';
+  const subscription = apiKeySource === 'none' && provider === 'firstParty' && !!account.subscriptionType;
+  const parts = [
+    subscription ? `Claude subscription (${account.subscriptionType})` : 'NOT a Claude subscription',
+    `token: ${account.tokenSource ?? 'unknown'}`,
+    `api key: ${apiKeySource}`,
+    `provider: ${provider}`,
+  ];
+  return { subscription, detail: parts.join(' · ') };
+}
+
 /** Maps Agent SDK messages to run events (assistant text and tool calls). */
 export function eventsFromMessage(m: SDKMessage): RunEvent[] {
   if (m.type !== 'assistant' || m.parent_tool_use_id) return [];
@@ -80,7 +100,15 @@ async function* runAgent(
       },
     },
   });
+  let authReported = false;
   for await (const m of q) {
+    if (m.type === 'system' && m.subtype === 'init' && !authReported && !resume) {
+      authReported = true;
+      const account = await q.accountInfo().catch(() => ({}));
+      const auth = describeAuth(m.apiKeySource, account);
+      yield event({ type: 'status', step: 'auth', detail: auth.detail });
+      if (!auth.subscription) yield event({ type: 'error', message: `Claude Code is not using the subscription: ${auth.detail}` });
+    }
     yield* eventsFromMessage(m);
     if (m.type === 'result') {
       result.sessionId = m.session_id;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { childEnv, redact, sh } from './exec.js';
-import { eventsFromMessage, summarizeToolUse } from './implement.js';
+import { describeAuth, eventsFromMessage, summarizeToolUse } from './implement.js';
 import { detectVerifyCommand, installCommand } from './verify.js';
 
 describe('detectVerifyCommand', () => {
@@ -65,5 +65,21 @@ describe('childEnv', () => {
     process.env.NODE_ENV = 'production';
     const r = await sh('echo "[${NODE_ENV-unset}]"', { cwd: process.cwd() });
     expect(r.output.trim()).toBe('[unset]');
+  });
+});
+
+describe('describeAuth', () => {
+  it('recognizes a subscription login', () => {
+    const a = describeAuth('none', { subscriptionType: 'max', tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiProvider: 'firstParty' });
+    expect(a.subscription).toBe(true);
+    expect(a.detail).toContain('Claude subscription (max)');
+  });
+  it('flags API-key or third-party billing', () => {
+    expect(describeAuth('ANTHROPIC_API_KEY', { apiProvider: 'firstParty' }).subscription).toBe(false);
+    expect(describeAuth('none', { apiProvider: 'bedrock' }).subscription).toBe(false);
+  });
+  it('never includes the account email', () => {
+    const a = describeAuth('none', { subscriptionType: 'pro', email: 'x@example.com' } as never);
+    expect(a.detail).not.toContain('@');
   });
 });
