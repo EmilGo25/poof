@@ -39,7 +39,7 @@ const service = z.strictObject({
   public: z.boolean().default(true),
   /** Container memory limit in MiB on the shared projects host. */
   memory: z.number().int().min(128).max(1024).default(512),
-  env: z.record(envName, z.string().max(1000)).default({}),
+  env: z.record(envName, z.string().max(1000).regex(/^[^\r\n]*$/, 'one line')).default({}),
   /** Names only. The owner sets the values in Poof; they never live in the repo. */
   secrets: z.array(envName).max(20).default([]),
   /** Run by Poof in a one-off container from the new image, before the swap. */
