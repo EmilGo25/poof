@@ -68,7 +68,7 @@ Alerts go to the SNS topic `poof-alerts-<stage>`. Subscribe once: `scripts/subsc
 
 You get a second email when an alarm returns to OK. On the host, Docker health checks mark a hung API, shell or Postgres unhealthy, and `poof-heal.timer` restarts it within a minute.
 
-**Termination protection** is on, and the root disk survives termination. To really remove the host, first turn protection off (EC2 console → instance → Actions → Instance settings → Change termination protection), and delete the leftover volume afterwards.
+**Termination protection** is on, and the root disk survives termination. The disk setting is applied once from the owner's machine (`scripts/deploy-host.sh` does it when run locally, or `aws ec2 modify-instance-attribute --instance-id <id> --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"DeleteOnTermination":false}}]'`). CI only checks it and warns. To really remove the host, first turn protection off (EC2 console → instance → Actions → Instance settings → Change termination protection), and delete the leftover volume afterwards.
 
 ## Operating
 

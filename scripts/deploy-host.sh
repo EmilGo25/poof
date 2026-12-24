@@ -29,15 +29,20 @@ INSTANCE="$(aws ec2 describe-instances --filters "Name=tag:aws:cloudformation:st
   "Name=instance-state-name,Values=pending,running" --query 'Reservations[0].Instances[0].InstanceId' --output text)"
 DOMAIN="$(aws ssm get-parameter --name "$PARAMS/domain" --query Parameter.Value --output text)"
 
-# The root disk holds the database: keep it if the instance is ever terminated. Set here, not in
-# CDK, because CloudFormation reports that change as a possible instance replacement. Idempotent.
-# Retried: the permission may have been added by the cdk deploy above (IAM is eventually consistent).
-for i in 1 2 3 4 5 6; do
-  aws ec2 modify-instance-attribute --instance-id "$INSTANCE" \
-    --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"DeleteOnTermination":false}}]' && break
-  [ "$i" = 6 ] && { echo "couldn't set the host disk to survive termination"; exit 1; }
-  sleep 10
-done
+# The root disk holds the database and must survive termination. Applied once by the owner (the
+# deploy role isn't granted it: it's authorized against the volume, whose id CDK doesn't know, and
+# it persists on the instance). CI only checks it, and warns without failing.
+KEEP_DISK="$(aws ec2 describe-instances --instance-ids "$INSTANCE" \
+  --query 'Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName==`/dev/xvda`].Ebs.DeleteOnTermination | [0]' --output text)"
+if [ "$KEEP_DISK" != "False" ]; then
+  if [ -z "${CI:-}" ]; then
+    aws ec2 modify-instance-attribute --instance-id "$INSTANCE" \
+      --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"DeleteOnTermination":false}}]'
+    echo "› host disk now survives termination"
+  else
+    echo "::warning::The host disk is still deleted on termination. Run scripts/deploy-host.sh once from the owner's machine (or the command in docs/HOSTING.md)."
+  fi
+fi
 
 # Owner identity + GitHub App credentials: copied from the owner's machine when run there
 # (CI skips this; the values are already in AWS). Nothing is printed.
