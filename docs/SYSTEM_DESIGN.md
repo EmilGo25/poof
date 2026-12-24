@@ -53,6 +53,7 @@ Poof is a **personal gateway and software factory for private AI projects**.
 | D34 | **Poof is hosted on one EC2 instance in the project account** (supersedes D32): a t4g.small (Amazon Linux 2023, pinned AMI) runs Caddy, shell, API and Postgres 17 in Docker; CloudFront in front gives HTTPS on `*.cloudfront.net` (no domain). The instance accepts HTTP only from CloudFront's managed prefix list **and** only with a secret origin header (Caddy returns 403 otherwise); no SSH (Session Manager only); IMDSv2 with hop limit 2. AWS access via the instance role (same least-privilege statements as the old Render user), so **no access key exists**. Config from SSM Parameter Store + Secrets Manager at boot; releases = immutable ECR tags pushed by `scripts/deploy-host.sh`, rolled out via SSM Run Command. Daily `pg_dump` to a private S3 bucket (30-day expiry), automatic security updates via dnf-automatic. Setup in `docs/HOSTING.md` | Chosen over Render (~$20/mo, long-lived AWS key), Lightsail (~$29, no instance roles for containers), ECS Fargate + ALB + RDS (~$45–50) and Amplify + Lambda (orchestrator doesn't fit Lambda). ≈$18/mo, paid from the free plan's credits first. Trade-off: the owner operates the server (single instance, single AZ, no automatic failover; a lost instance is restored from the latest daily backup). |
 | D35 | **CI/CD with GitHub Actions** (`.github/workflows/ci-cd.yml`): every PR and push runs typecheck, lint, unit tests and API e2e tests (Postgres service); PRs also build the three ARM images. Pushes to **`main`** (the default branch; work lands through PRs) deploy automatically, no approval step: factory image when `agents/factory` or `packages/events` changed, then `scripts/deploy-host.sh` (`cdk deploy` + new release + health check through CloudFront). AWS access via GitHub OIDC → role `poof-github-deploy-<stage>`, trusted only for `repo:<owner>/poof:ref:refs/heads/main`; the role ARN is a repo secret. Values the deploy must not lose (pinned host AMI, current factory image tag) live in SSM under `/poof/<stage>/deploy/` | The role can run `cdk deploy`, i.e. change anything in the stack, so branch protection on `main` (PR + passing CI) is part of the boundary. PRs, including from forks, run on `refs/pull/*` and can't assume the role. |
 | D36 | **Alarms and self-healing for the hosted Poof**: SNS topic `poof-alerts-<stage>` (owner's email subscribed out of band with `scripts/subscribe-alerts.sh`, never in the repo) gets every alarm and its recovery. The host reboots on instance status-check failure and is recovered onto healthy hardware on system status-check failure. A Lambda in the project Region checks `https://<CloudFront>/api/health` every 5 minutes (alarm after 2 failures or missing data). The factory runtime alarms on SystemErrors, Errors and Throttles. The runtime's log groups keep 30 days. On the host, Docker health checks (API, shell, Postgres) plus `poof-heal.timer` restart unhealthy containers. The host has termination protection, and its root disk survives termination (set by `deploy-host.sh` via the EC2 API, because changing it in CloudFormation shows as a possible instance replacement) | No us-east-1 resources: CloudFront's own metrics live only there, so the site check runs from the project Region instead. ≈$1/month (8 alarms, Lambda within the free tier). Still a single instance: an AZ outage means downtime until it recovers. |
+| D37 | **Publish: hosted deploys for registered projects, "the agent proposes, code applies"** (§4.6). A dedicated Publish page shows every stage live, from analysis to the deployed address, with the approval in the same place. The factory analyzes the repo and proposes, in a PR, a Dockerfile, a health endpoint and a declarative `deploy:` spec in `poof.yaml`. Poof shows the owner the spec, the `cdk diff` and a cost estimate. After approval, Poof's control plane builds (CodeBuild, ARM) and applies a per-project CDK stack made **only of vetted building blocks** (v1: web service, Postgres, secrets) through a restricted CloudFormation execution role, then releases to a shared **projects host** (separate from Poof's) and verifies through the project's own CloudFront address. The agent never gets AWS write access; read-only AWS MCP tools come in v2, a deploy-failure diagnosis agent in v3. Human-in-the-loop waits stay in Poof's Postgres-backed orchestrator (no LangGraph); Lambda Durable Functions is the upgrade path once Poof runs more than one API instance | Apps differ, so an agent should reason about them, but agent-made AWS changes would bypass review, diffs and cost control, and expose AWS to prompt injection from repo content. No domain yet (owner's choice): one CloudFront distribution per project; subdomains later without redesign. ≈$20/month for the projects host plus a few dollars per project. |
 | D22 | **AWS region `eu-north-1`**, profile `poof` (new AWS experience project, FREE plan, $100 credits; Bedrock, AgentCore, ECR, S3, CodeBuild, CloudFormation, Secrets Manager, KMS and CloudWatch are all on the free-plan list) | All AWS resources go there. Other regions are blocked by an organization policy. Bedrock Claude via `eu.*` inference profiles. |
 
 ## 2. Prior art: what we borrow
@@ -189,7 +190,7 @@ interface GitProvider {               // GitHubProvider (App) now, GitLabProvide
   watch(cr, onChange): Unsubscribe;   // polling now, webhooks when hosted
 }
 
-interface DeployTarget {              // LocalTarget now, RenderTarget later
+interface DeployTarget {              // LocalTarget now, AwsTarget for Publish (D37, §4.6)
   deploy(project, env, sha): Promise<Deploy>;
   status(deploy): Promise<DeployStatus>;
   rollback(project, env): Promise<Deploy>;
@@ -248,6 +249,8 @@ When a project is registered, Poof offers a **bootstrap run**. It is a normal fa
 3. Adds unit-test scaffolding if it's missing.
 4. Adds the poof widget `<script>` tag.
 
+Publish (§4.6) uses a separate proposal run for the Dockerfile, health endpoint and `deploy:` spec, so making a project deployable doesn't wait on its tests.
+
 **Smoke fallback** (until bootstrap is merged): QA verify does a headless crawl of the health path and the links it finds from `/`. It fails on non-2xx responses, uncaught errors or console errors.
 
 ### 4.5 Claude subscription authentication (owner only)
@@ -255,6 +258,98 @@ When a project is registered, Poof offers a **bootstrap run**. It is a normal fa
 * **POC:** run `claude setup-token` locally and add it in Settings → Connections. It is stored in AWS Secrets Manager (D29) and never shown again. Connections can be tested, replaced, made default and deleted.
 * **Later:** a guided login inside Poof, where a worker session runs `setup-token` and Poof relays the URL and code.
 * Policy: individual use only (D1). API-key or Bedrock connections are the path if Poof ever has other users.
+
+### 4.6 Publish: hosted deploys for registered projects (D37)
+
+**Goal.** A registered project goes from repo to a public HTTPS address on AWS, then redeploys on every merge, without the owner writing infrastructure code and without an agent changing AWS directly.
+
+**Principle: the agent proposes, code applies.** Apps differ: one is a single web container, another needs Postgres, secrets, a worker or a nightly job. An agent reasons about that difference. But AWS changes made by an agent at runtime would bypass review, `cdk diff` and cost control, and anything in the repo (README, issue text, code comments) could steer it through prompt injection. So:
+
+| Step | Who | What happens |
+|---|---|---|
+| 1. Analyze | Factory agent (no AWS credentials, unchanged from §4.2) | Reads the repo, decides what the app needs: services, runtime, port, health check, data stores, secret names, env vars. Follows the "Make a repo deployable" section of the `deploy-to-aws` skill. |
+| 2. Propose | Factory agent, as a PR | Adds a Dockerfile, a health endpoint and a `deploy:` section in `poof.yaml`. |
+| 3. Validate | Poof (`packages/manifest`, zod) | Rejects unknown keys and anything outside the v1 catalog or its limits. |
+| 4. Preview | Poof control plane | Synthesizes the project's stack from the spec with Poof's own CDK app (never code from the project repo), runs `cdk diff`, and estimates the monthly cost. |
+| 5. Approve | Owner | One screen: the PR, the spec, the `cdk diff`, the cost estimate, and the secrets to fill in. Approving merges the PR and accepts the infrastructure. |
+| 6. Apply and release | Poof control plane | Builds the image, applies the stack, releases to the projects host and verifies through the project's CloudFront address. |
+
+**The deploy spec (`poof.yaml`).** Declarative and closed. The agent fills it in; it can't add infrastructure the catalog doesn't have.
+
+```yaml
+deploy:
+  services:
+    - name: web
+      dockerfile: Dockerfile        # built for linux/arm64
+      port: 3000
+      health: /api/health
+      public: true                  # exactly one public service in v1
+      memory: 512                   # MiB, container limit on the shared host
+      env: { NODE_ENV: production }
+      secrets: [ANTHROPIC_API_KEY]  # names only; the owner fills the values in Poof
+  postgres: { version: 17 }         # optional
+```
+
+**Building-block catalog.** Each spec entry maps to a tested CDK construct in `infra/projects`. New kinds of infrastructure arrive as reviewed PRs to that catalog, never at deploy time.
+
+| Block | v1 | Implementation |
+|---|---|---|
+| `services[]` (one public web service) | yes | Container on the projects host behind Caddy, its own CloudFront distribution, Docker health check, heal timer (as in D36) |
+| `postgres` | yes | Postgres container on the projects host with a host volume and a daily `pg_dump` to the projects backup bucket |
+| `secrets` | yes | One Secrets Manager secret per project and name, values set by the owner in Poof, rendered into the container's env file at release |
+| Worker / cron services | v2 | Non-public containers; cron through a systemd timer |
+| Object storage | v2 | One S3 bucket per project, access through the host role scoped to that bucket |
+| Managed Postgres (RDS) | later | When a project needs it; it changes the cost estimate a lot, so the approval screen must show it |
+
+**Run states.** Publish is a new run kind in the existing orchestrator (§4.1), not a new system.
+
+* First publish: `analyzing → proposal_open → awaiting_approval → merging → building → applying → releasing → verifying → live` or `failed`.
+* Later merges: `building → releasing → verifying`. A merge that changes the `deploy:` spec goes back through `previewing → awaiting_approval` before `applying`.
+* Rollback re-releases the previous image tag. A database migration that breaks rollback remains a known limitation, as with LocalTarget.
+* `AwsTarget` implements the `DeployTarget` interface (§4.3) for all of this.
+
+**Publish UI.** A dedicated page per project, `/projects/<name>/publish`, shows the whole path from repo to live address. It reads the same run events the factory already streams over SSE (`packages/events`), so it updates live.
+
+* **Pipeline view:** the stages in order (Analyze, Proposal PR, Approval, Build, Apply, Release, Verify, Live), each with its state (waiting, running, passed, failed, skipped), start time and duration. A failed stage shows its error and a link to the full log.
+* **Stage details:** expanding a stage shows its log stream (agent transcript for Analyze, CodeBuild log for Build, CloudFormation events for Apply, release and health-check output for Release and Verify).
+* **Approval panel:** at the approval stage, the PR link, the proposed spec, the `cdk diff`, the cost estimate and the secrets to fill, with **Approve** and **Reject**. Approving here is the same approval as anywhere else in Poof.
+* **Live status:** the CloudFront address, the release that's live (commit and time), the site check's latest result, and the project's alarms.
+* **History:** past publish and release runs with their outcome, and **Roll back** to any earlier successful release.
+* The home page tile shows a small status badge (live, deploying, failed, not published) that opens this page.
+
+**Human-in-the-loop waits.** The orchestrator keeps run state in Postgres, and the owner's approval resumes the run, exactly like PR approval today. No LangGraph, which stays in the chat (§5). The upgrade path, once Poof runs more than one API instance, is Lambda Durable Functions: a durable execution waits for a callback (up to a year, with no compute cost while waiting), and Poof's approval endpoint sends that callback. Step Functions (`.waitForTaskToken`) is the alternative if the flow becomes mostly AWS service calls.
+
+**AWS services.**
+
+| Need | Service | Notes |
+|---|---|---|
+| Agent runs (analyze, later diagnose) | AgentCore Runtime (existing) | New prompts in the same worker |
+| Image builds | CodeBuild, ARM | Runs untrusted repo code (Dockerfile `RUN`), so its role can only push to that project's ECR repository. No secrets, no other AWS access |
+| Applying stacks | CloudFormation through CDK, one stack per project | Uses a dedicated CloudFormation execution role with a permissions boundary that allows only the catalog's resource types, tagged or named for that project. Not the bootstrap's default admin execution role |
+| Running apps | EC2 projects host (t4g.small) | Separate from Poof's host. Its role can pull only the project ECR repositories, read only the projects' parameters and secrets, and write only to the projects backup bucket. No access to Poof's secrets |
+| Public address | CloudFront per project | No domain yet. Each distribution sends a project header and a shared origin secret; Caddy routes by the header and refuses requests without the secret. Subdomains can replace this later |
+| Monitoring | CloudWatch, the D36 site-check Lambda (one check per project URL), the existing alerts topic | |
+| Per-project limit | AWS Budgets, one cost budget per project by tag | Alarm only, no budget actions |
+| Cost estimate | Public AWS price-list files | The Pricing API endpoints are outside the project Region |
+
+**Isolation.** Projects share one host and are separated by containers, one Docker network per project and per-project env files. That's acceptable for the owner's own projects (D1). A project that needs stronger isolation gets its own host, a later option behind the same spec.
+
+**Cost.** About $20 a month for the projects host (instance, disk, public IPv4). Per project: $0.40 a month per secret, cents for ECR, S3 backups and CloudFront at pilot traffic, and a few build minutes per deploy. Budgets without actions cost nothing. Figures to confirm against current prices when it's built.
+
+**Phases.**
+
+| Phase | Scope |
+|---|---|
+| v1 | Publish UI (pipeline, approval panel, live status, history), spec and validation, the three v1 blocks, projects host, CodeBuild, per-project stack and CloudFront, approval screen with `cdk diff` (cost estimate may follow), deploy on merge, rollback. Pilot: form-filler |
+| v2 | Read-only AWS MCP tools for the agent (docs, pricing, Region availability, and describe and log reads scoped to the project's tags); cost estimate on the approval screen; worker, cron and bucket blocks |
+| v3 | Deploy-failure diagnosis: an agent with the read-only tools and the skill's troubleshooting table opens a fix PR. Agent-proposed catalog blocks, as reviewed PRs to `infra/projects` |
+
+**Pilot: form-filler.** One Next.js service, no database, one secret (`ANTHROPIC_API_KEY`). The proposal PR adds a Dockerfile, a health route, `next start` on the container port, and the `deploy:` section. Done when it's live at its own CloudFront address, a merge redeploys it, a rollback works, and its site check reports to the alerts topic.
+
+**Open questions.**
+1. Hosted QA environments: v1 publishes one environment, and QA stays local (§4.3). Add a hosted QA environment per project or not?
+2. Where Poof's control plane runs `cdk synth` and `cdk deploy`: a second CodeBuild project that checks out Poof's repo at the deployed commit (preferred: keeps CDK and Docker off the Poof host), or the API container.
+3. Database migrations on release: run the image's migrate command before swapping, as Poof does for itself, or declare it in the spec.
 
 ## 5. Chat over projects (R2): LangGraph orchestrator
 
@@ -456,6 +551,7 @@ It also adds:
 | 1 | From the shell: "add a 'clear all fields' button" → PR → you approve → merged. |
 | 2 | Merge → `:3011` rebuilt at the merged SHA → smoke crawl passes → you approve prod → `:3010` updated. A rollback drill works. |
 | 3 | The bootstrap PR is merged. In the widget on `:3010` you pick a button and say "make this primary-colored" → fast-lane run → QA e2e green → promote. |
+| Publish (D37) | The proposal PR is approved on the Publish page → form-filler is live at its own CloudFront address → a merge redeploys it, watched stage by stage → rollback works. |
 | 4 | Chat: "what fields does form-filler detect on this PDF?" (via a small MCP tool added to form-filler) → then "add support for date fields" → `factory.start_run` with a confirm card. |
 
 ---

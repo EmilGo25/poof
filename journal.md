@@ -262,3 +262,10 @@ Implementation decisions made while building phase 0:
   - `references/troubleshooting.md`: every failure hit while hosting Poof (symptom, cause, check, fix) and a debugging order.
   - `templates/Dockerfile.node`.
 - A "Make a repo deployable" section is the only part meant for the factory agent: repo changes through a PR, no AWS access. Poof's control plane keeps the build and deploy.
+
+### D37: Publish design (2026-12-24)
+- The owner chose the **"agent proposes, code applies"** approach over giving the agent AWS write access through MCP. Reason: apps differ, so an agent should analyze them, but agent-made AWS changes would bypass review, `cdk diff` and cost control, and expose AWS to prompt injection from repo content. The agent writes a Dockerfile, health endpoint and a closed `deploy:` spec in a PR; Poof maps it to vetted CDK building blocks (v1: web service, Postgres, secrets), shows the diff and cost, and applies after the owner approves.
+- **No LangGraph for Publish:** the agent loop is the Claude Agent SDK on AgentCore, and the approval waits stay in Poof's Postgres-backed orchestrator. LangGraph stays in the chat. Upgrade path for the waits: Lambda Durable Functions callbacks (the AWS counterpart to LangGraph's `interrupt()`), once Poof runs more than one API instance.
+- Checked that every service Publish needs is on the project's free plan (CodeBuild, CloudFormation, Budgets, EventBridge, Step Functions, RDS, AgentCore, CloudFront).
+- The owner asked for **a dedicated UI showing every stage from start to deployed**: a per-project Publish page with a live pipeline view, per-stage logs, the approval panel, live status and history with rollback.
+- No domain yet: one CloudFront distribution per project on a separate projects host. Pilot: form-filler.
