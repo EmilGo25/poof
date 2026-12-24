@@ -70,3 +70,52 @@ export interface AvailableRepo {
   htmlUrl: string;
   registered: boolean;
 }
+
+export type RunState =
+  | "queued"
+  | "implementing"
+  | "awaiting_code_approval"
+  | "merging"
+  | "merged"
+  | "no_changes"
+  | "rejected"
+  | "failed";
+
+export interface Run {
+  id: string;
+  projectId: string;
+  origin: string;
+  prompt: string;
+  state: RunState;
+  branch: string;
+  prNumber: number | null;
+  prUrl: string | null;
+  commitSha: string | null;
+  mergedSha: string | null;
+  checksState: "none" | "pending" | "success" | "failure";
+  summary: string | null;
+  error: string | null;
+  costUsd: number | null;
+  createdAt: string;
+  updatedAt: string;
+  project: { slug: string; name: string; icon: string | null; repoPath: string };
+  approvals?: Array<{ id: string; gate: string; status: string; decidedAt: string | null }>;
+}
+
+export type RunEvent =
+  | { ts: string; type: "status"; step: string; detail?: string }
+  | { ts: string; type: "message"; text: string }
+  | { ts: string; type: "action"; tool: string; summary: string }
+  | { ts: string; type: "verify"; command: string; ok: boolean; output: string; attempt: number }
+  | {
+      ts: string;
+      type: "phase_result";
+      outcome: "pr_opened" | "no_changes" | "failed";
+      summary: string;
+      pr?: { number: number; url: string };
+      filesChanged?: string[];
+      verifyOk?: boolean;
+      costUsd?: number;
+      durationMs?: number;
+    }
+  | { ts: string; type: "error"; message: string };

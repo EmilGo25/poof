@@ -160,6 +160,94 @@ export class GitHubService {
     return repos.sort((a, b) => (b.pushedAt ?? '').localeCompare(a.pushedAt ?? ''));
   }
 
+  /** Installation that covers a repository. */
+  async repoInstallationId(fullName: string): Promise<number> {
+    const inst = await this.request<{ id: number }>(`/repos/${fullName}/installation`, { token: await this.appJwt() });
+    return inst.id;
+  }
+
+  /**
+   * A fresh installation token restricted to ONE repository (and the app's permissions),
+   * handed to the factory worker for a single run (§4.2, §8.2). Not cached.
+   */
+  async repoScopedToken(fullName: string): Promise<string> {
+    const installationId = await this.repoInstallationId(fullName);
+    const res = await this.request<{ token: string }>(`/app/installations/${installationId}/access_tokens`, {
+      method: 'POST',
+      token: await this.appJwt(),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repositories: [fullName.split('/')[1]] }),
+    });
+    return res.token;
+  }
+
+  private botIdentity?: { name: string; email: string };
+
+  /** Commit author for factory commits: the app's bot user, e.g. poof-emilgo25[bot]. */
+  async botAuthor(): Promise<{ name: string; email: string }> {
+    if (this.botIdentity) return this.botIdentity;
+    const app = await this.store.require();
+    const name = `${app.slug}[bot]`;
+    const user = await this.request<{ id: number }>(`/users/${encodeURIComponent(name)}`);
+    this.botIdentity = { name, email: `${user.id}+${name}@users.noreply.github.com` };
+    return this.botIdentity;
+  }
+
+  async getPull(fullName: string, number: number) {
+    const token = await this.installationToken(await this.repoInstallationId(fullName));
+    const pr = await this.request<{
+      state: 'open' | 'closed';
+      merged: boolean;
+      merge_commit_sha: string | null;
+      mergeable: boolean | null;
+      head: { sha: string; ref: string };
+    }>(`/repos/${fullName}/pulls/${number}`, { token });
+    return pr;
+  }
+
+  /** Combined state of check runs + commit statuses on a commit: none | pending | success | failure. */
+  async checksState(fullName: string, sha: string): Promise<'none' | 'pending' | 'success' | 'failure'> {
+    const token = await this.installationToken(await this.repoInstallationId(fullName));
+    const [runs, status] = await Promise.all([
+      this.request<{ total_count: number; check_runs: Array<{ status: string; conclusion: string | null }> }>(
+        `/repos/${fullName}/commits/${sha}/check-runs?per_page=100`,
+        { token },
+      ),
+      this.request<{ total_count: number; state: string }>(`/repos/${fullName}/commits/${sha}/status`, { token }),
+    ]);
+    return combineChecks(runs.check_runs, status.total_count > 0 ? status.state : null);
+  }
+
+  async mergePull(fullName: string, number: number, title: string): Promise<string> {
+    const token = await this.installationToken(await this.repoInstallationId(fullName));
+    const res = await this.request<{ sha: string; merged: boolean }>(`/repos/${fullName}/pulls/${number}/merge`, {
+      method: 'PUT',
+      token,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ merge_method: 'squash', commit_title: `${title} (#${number})` }),
+    });
+    return res.sha;
+  }
+
+  async closePull(fullName: string, number: number): Promise<void> {
+    const token = await this.installationToken(await this.repoInstallationId(fullName));
+    await this.request(`/repos/${fullName}/pulls/${number}`, {
+      method: 'PATCH',
+      token,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: 'closed' }),
+    });
+  }
+
+  async deleteBranch(fullName: string, branch: string): Promise<void> {
+    const token = await this.installationToken(await this.repoInstallationId(fullName));
+    try {
+      await this.request(`/repos/${fullName}/git/refs/heads/${branch}`, { method: 'DELETE', token });
+    } catch (e) {
+      if (!(e instanceof GitHubError && (e.status === 422 || e.status === 404))) throw e;
+    }
+  }
+
   /** Raw text of a file on the default branch, or null when it doesn't exist. */
   async readFile(installationId: number, fullName: string, path: string): Promise<string | null> {
     const token = await this.installationToken(installationId);
@@ -173,4 +261,18 @@ export class GitHubService {
       throw e;
     }
   }
+}
+
+/** Pure: fold check runs and the legacy combined status into one state. */
+export function combineChecks(
+  checkRuns: Array<{ status: string; conclusion: string | null }>,
+  legacyState: string | null,
+): 'none' | 'pending' | 'success' | 'failure' {
+  if (checkRuns.length === 0 && !legacyState) return 'none';
+  const bad = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure']);
+  if (checkRuns.some((r) => r.conclusion && bad.has(r.conclusion)) || legacyState === 'failure' || legacyState === 'error') {
+    return 'failure';
+  }
+  if (checkRuns.some((r) => r.status !== 'completed') || legacyState === 'pending') return 'pending';
+  return 'success';
 }

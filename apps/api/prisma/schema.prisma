@@ -36,6 +36,7 @@ model Project {
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
   environments   Environment[]
+  runs           Run[]
 
   @@map("projects")
 }
@@ -53,4 +54,63 @@ model Environment {
 
   @@unique([projectId, name])
   @@map("environments")
+}
+
+/// A factory run (§4.1). Phase 1 states:
+/// queued → implementing → awaiting_code_approval → merging → merged
+/// terminal alternatives: no_changes | rejected | failed
+model Run {
+  id          String     @id @default(uuid())
+  projectId   String
+  project     Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// shell | chat | widget
+  origin      String     @default("shell")
+  prompt      String
+  context     Json?
+  state       String     @default("queued")
+  branch      String
+  prNumber    Int?
+  prUrl       String?
+  commitSha   String?
+  mergedSha   String?
+  /// none | pending | success | failure (GitHub checks on the PR head)
+  checksState String     @default("none")
+  summary     String?
+  error       String?
+  costUsd     Float?
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+  events      RunEvent[]
+  approvals   Approval[]
+
+  @@index([projectId, createdAt])
+  @@index([state])
+  @@map("runs")
+}
+
+model RunEvent {
+  runId   String
+  run     Run      @relation(fields: [runId], references: [id], onDelete: Cascade)
+  seq     Int
+  type    String
+  payload Json
+  ts      DateTime
+
+  @@id([runId, seq])
+  @@map("run_events")
+}
+
+/// A human gate (§4.1): plan | code | prod | permission. Phase 1 uses `code`.
+model Approval {
+  id        String    @id @default(uuid())
+  runId     String
+  run       Run       @relation(fields: [runId], references: [id], onDelete: Cascade)
+  gate      String
+  /// pending | approved | rejected
+  status    String    @default("pending")
+  decidedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([runId])
+  @@map("approvals")
 }

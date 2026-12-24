@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { Plus } from "lucide-react";
 import { AppHeader } from "@/components/app-header";
 import { ApiDownCard, LoginCard, SetupCard } from "@/components/gate-cards";
+import { BedrockStatusPanel } from "@/components/bedrock-status";
 import { ProjectCard } from "@/components/project-card";
 import { buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -64,6 +65,8 @@ function ProjectGrid() {
           ))}
         </div>
       )}
+
+      <BedrockStatusPanel />
     </main>
   );
 }
@@ -72,7 +75,8 @@ export default function Home() {
   const session = useSession();
   const [loginError, setLoginError] = useState<string | null>(null);
   useEffect(() => {
-    setLoginError(new URLSearchParams(window.location.search).get("error"));
+    const t = setTimeout(() => setLoginError(new URLSearchParams(window.location.search).get("error")), 0);
+    return () => clearTimeout(t);
   }, []);
 
   return (

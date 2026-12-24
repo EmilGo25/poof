@@ -1,5 +1,7 @@
 import { Module } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { BedrockController } from './bedrock/bedrock.controller.js';
+import { BedrockService } from './bedrock/bedrock.service.js';
 import { AuthController } from './auth/auth.controller.js';
 import { OwnerGuard } from './auth/owner.guard.js';
 import { SessionService } from './auth/session.service.js';
@@ -9,18 +11,27 @@ import { GitHubAppStore } from './github/github-app.store.js';
 import { GitHubService } from './github/github.service.js';
 import { SetupController } from './github/setup.controller.js';
 import { HealthController } from './health/health.controller.js';
+import { RunsController } from './runs/runs.controller.js';
+import { RunsService } from './runs/runs.service.js';
+import { workerClientProvider } from './runs/worker.client.js';
+import { ClaudeTokenService } from './settings/claude-token.service.js';
+import { SettingsController } from './settings/settings.controller.js';
 import { PrismaModule } from './prisma/prisma.module.js';
 import { ProjectsController } from './projects/projects.controller.js';
 import { ProjectsService } from './projects/projects.service.js';
 
 @Module({
   imports: [ConfigModule, PrismaModule],
-  controllers: [HealthController, SetupController, AuthController, ProjectsController],
+  controllers: [HealthController, SetupController, AuthController, ProjectsController, BedrockController, RunsController, SettingsController],
   providers: [
     GitHubAppStore,
     GitHubService,
     SessionService,
     ProjectsService,
+    BedrockService,
+    RunsService,
+    ClaudeTokenService,
+    workerClientProvider,
     { provide: APP_GUARD, useClass: OwnerGuard },
     { provide: APP_FILTER, useClass: ErrorsFilter },
   ],

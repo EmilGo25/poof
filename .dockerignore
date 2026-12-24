@@ -1,0 +1,8 @@
+**/node_modules
+**/dist
+**/.next
+**/cdk.out
+**/.env
+**/.env.*
+.git
+apps/api/src/generated

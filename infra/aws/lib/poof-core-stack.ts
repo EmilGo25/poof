@@ -1,4 +1,6 @@
-import { CfnOutput, Duration, RemovalPolicy, Stack, Tags, type StackProps } from 'aws-cdk-lib';
+import { CfnOutput, Duration, RemovalPolicy, SecretValue, Stack, Tags, type StackProps } from 'aws-cdk-lib';
+import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as s3 from 'aws-cdk-lib/aws-s3';
@@ -7,6 +9,8 @@ import type { Construct } from 'constructs';
 export interface PoofCoreStackProps extends StackProps {
   /** dev now; prod becomes a second AWS project at the hosted phase (D13). */
   stage: 'dev' | 'prod';
+  /** Tag of the factory worker image in ECR. The runtime is created only once an image exists. */
+  factoryImageTag?: string;
 }
 
 /**
@@ -20,6 +24,7 @@ export class PoofCoreStack extends Stack {
   readonly artifacts: s3.Bucket;
   readonly factoryRepo: ecr.Repository;
   readonly runtimeRole: iam.Role;
+  readonly claudeToken: secretsmanager.Secret;
 
   constructor(scope: Construct, id: string, props: PoofCoreStackProps) {
     super(scope, id, props);
@@ -107,6 +112,48 @@ export class PoofCoreStack extends Stack {
     // Run artifacts. Per-session scoping with aws:AgentCoreRuntimeSourceSid comes in phase 1.
     this.artifacts.grantReadWrite(this.runtimeRole, 'runs/*');
 
+    // The owner's Claude subscription token (§4.5). Created with a placeholder; the owner sets the
+    // real value from Poof → Settings (PutSecretValue). Only the runtime role can read it.
+    this.claudeToken = new secretsmanager.Secret(this, 'ClaudeToken', {
+      secretName: `poof/${stage}/claude-oauth-token`,
+      description: 'Claude subscription token (claude setup-token) used by the Poof factory worker',
+      secretStringValue: SecretValue.unsafePlainText('{"unset":true}'),
+      removalPolicy: ephemeral ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN,
+    });
+    this.claudeToken.grantRead(this.runtimeRole);
+
+    if (props.factoryImageTag) {
+      // Phase 1: the factory worker on AgentCore Runtime (§4.2). HTTP protocol: /ping + /invocations (SSE).
+      // Inbound auth is IAM (SigV4, no JWT authorizer): only principals in this account can invoke it.
+      // PUBLIC network mode for the dev POC: the worker needs outbound internet (GitHub, Anthropic, npm).
+      const runtime = new agentcore.CfnRuntime(this, 'FactoryRuntime', {
+        agentRuntimeName: `poof_factory_${stage}`,
+        description: 'Poof factory worker: Claude Code via the Agent SDK, one microVM per run phase',
+        roleArn: this.runtimeRole.roleArn,
+        agentRuntimeArtifact: {
+          containerConfiguration: { containerUri: `${this.factoryRepo.repositoryUri}:${props.factoryImageTag}` },
+        },
+        networkConfiguration: { networkMode: 'PUBLIC' },
+        protocolConfiguration: 'HTTP',
+        lifecycleConfiguration: { idleRuntimeSessionTimeout: 900, maxLifetime: 7200 },
+        environmentVariables: {
+          // Non-secret configuration only; the token itself is fetched from Secrets Manager.
+          CLAUDE_TOKEN_SECRET_ID: this.claudeToken.secretArn,
+          WORKSPACE_DIR: '/tmp/poof-work',
+        },
+      });
+      runtime.node.addDependency(this.runtimeRole);
+      const endpoint = new agentcore.CfnRuntimeEndpoint(this, 'FactoryEndpoint', {
+        agentRuntimeId: runtime.attrAgentRuntimeId,
+        agentRuntimeVersion: runtime.attrAgentRuntimeVersion,
+        name: 'live',
+        description: 'Always points at the latest factory runtime version',
+      });
+      new CfnOutput(this, 'FactoryRuntimeArn', { value: runtime.attrAgentRuntimeArn });
+      new CfnOutput(this, 'FactoryEndpointName', { value: endpoint.name });
+    }
+
+    new CfnOutput(this, 'ClaudeTokenSecretArn', { value: this.claudeToken.secretArn });
     new CfnOutput(this, 'ArtifactsBucketName', { value: this.artifacts.bucketName });
     new CfnOutput(this, 'FactoryRepoUri', { value: this.factoryRepo.repositoryUri });
     new CfnOutput(this, 'AgentRuntimeRoleArn', { value: this.runtimeRole.roleArn });

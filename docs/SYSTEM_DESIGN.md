@@ -40,6 +40,10 @@ Poof is a **personal gateway and software factory for private AI projects**.
 | D19 | **Chat model = Claude on Bedrock** (`ChatBedrockConverse`) | Uses the runtime's IAM role. Bedrock model access must be enabled in the region. |
 | D20 | **Project secrets: QA and prod share keys for now** (e.g. one `ANTHROPIC_API_KEY`) | The `~/.poof/secrets/<project>/<env>.env` layout already supports separate keys later with no design change. |
 | D21 | **form-filler ports:** prod `:3010`, QA `:3011`, `:3000` left for dev | — |
+| D24 | **Phase 1 worker transport = SSE over `/invocations`**, not WebSocket | One-way event stream is enough while there are no mid-run human prompts. The agent runs with a fixed tool allowlist (`dontAsk`), not interactive `canUseTool` approvals. WebSocket comes with plan/permission gates. |
+| D25 | **Claude token in AWS Secrets Manager** (`poof/<stage>/claude-oauth-token`), not the AgentCore Identity vault | Simpler for one owner: Poof writes it (PutSecretValue), only the runtime role reads it. Revisit if Poof gets other users. |
+| D26 | **Factory runtime in PUBLIC network mode** for dev, with IAM (SigV4) inbound auth | The worker needs outbound GitHub, Anthropic and npm access. A VPC with NAT costs money and isn't needed for one owner. |
+| D27 | **Code gate always on; merge = squash** via the API, branch deleted | The PR is the review surface. Approving in Poof squash-merges; rejecting closes the PR. Merges/closes done on GitHub are picked up by polling (30 s). |
 | D22 | **AWS region `eu-north-1`**, profile `poof` (new AWS experience project, FREE plan, $100 credits; Bedrock, AgentCore, ECR, S3, CodeBuild, CloudFormation, Secrets Manager, KMS and CloudWatch are all on the free-plan list) | All AWS resources go there. Other regions are blocked by an organization policy. Bedrock Claude via `eu.*` inference profiles. |
 
 ## 2. Prior art: what we borrow
@@ -156,9 +160,11 @@ stateDiagram-v2
 ### 4.2 Factory worker
 
 * Image: Node 22, Claude Code CLI, Claude Agent SDK, git, `gh`, Playwright (to *author* and dry-run tests), common toolchains.
-* Input: `{runId, phase, project, repo, ref, prompt, context}`. Output: an event stream over the invocation's WebSocket.
+* Input: `workerInvocationSchema` in `packages/events` (`{runId, phase, prompt, repo{fullName, baseBranch, token}, branch, verify?, context?, author}`). Output: `RunEvent`s as SSE on the `/invocations` response (D24); the run ends with one `phase_result`.
+* Steps (implement): clone → drop the token from `.git/config` → install → Claude Code (Agent SDK, `dontAsk` + tool allowlist, no push/remote/web) → verify with up to 2 fix loops (resumed session) → commit as the app bot → push `poof/<run>` → open the PR.
+* Local dev runs the same image with docker (`WORKER_MODE=local`); `WORKER_MODE=agentcore` invokes the runtime with one runtime session per run.
 * Credentials:
-  * Claude token from AgentCore Identity, injected as `CLAUDE_CODE_OAUTH_TOKEN`, with `ANTHROPIC_API_KEY` unset.
+  * Claude token from Secrets Manager (D25), injected only into the agent process as `CLAUDE_CODE_OAUTH_TOKEN`, with `ANTHROPIC_API_KEY` unset.
   * A **1-hour GitHub installation token for one repo**, minted by the API and passed in the invocation payload. It is never logged.
 * A safety-net PR opens if the agent didn't open one.
 
@@ -236,7 +242,7 @@ When a project is registered, Poof offers a **bootstrap run**. It is a normal fa
 
 ### 4.5 Claude subscription authentication (owner only)
 
-* **POC:** run `claude setup-token` locally and paste the token into Settings. It is stored in the AgentCore Identity vault.
+* **POC:** run `claude setup-token` locally and paste the token into Settings. It is stored in AWS Secrets Manager (D25) and never shown again.
 * **Later:** a guided login inside Poof, where a worker session runs `setup-token` and Poof relays the URL and code.
 * Policy: individual use only (D1). API-key or Bedrock connections are the path if Poof ever has other users.
 

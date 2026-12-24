@@ -19,6 +19,14 @@ export interface PoofConfig {
   ownerLogin: string;
   poofHome: string;
   secureCookies: boolean;
+  awsRegion: string;
+  bedrockChatModelId: string;
+  claudeTokenSecretId: string;
+  /** local: the worker container on WORKER_URL; agentcore: the AgentCore runtime (§4.2). */
+  workerMode: 'local' | 'agentcore';
+  workerUrl: string;
+  factoryRuntimeArn: string | null;
+  factoryRuntimeQualifier: string;
 }
 
 export function loadConfig(): PoofConfig {
@@ -31,6 +39,14 @@ export function loadConfig(): PoofConfig {
     ownerLogin: required('POOF_OWNER_GITHUB_LOGIN'),
     poofHome: expandHome(process.env.POOF_HOME ?? '~/.poof'),
     secureCookies: apiOrigin.startsWith('https://'),
+    awsRegion: process.env.AWS_REGION ?? 'eu-north-1',
+    // EU inference profile, verified with `aws bedrock list-inference-profiles` (D19 fallback, D22).
+    bedrockChatModelId: process.env.BEDROCK_CHAT_MODEL_ID ?? 'eu.anthropic.claude-sonnet-4-6',
+    claudeTokenSecretId: process.env.CLAUDE_TOKEN_SECRET_ID ?? 'poof/dev/claude-oauth-token',
+    workerMode: process.env.WORKER_MODE === 'agentcore' ? 'agentcore' : 'local',
+    workerUrl: process.env.WORKER_URL ?? 'http://localhost:8080',
+    factoryRuntimeArn: process.env.FACTORY_RUNTIME_ARN ?? null,
+    factoryRuntimeQualifier: process.env.FACTORY_RUNTIME_QUALIFIER ?? 'live',
   };
 }
 

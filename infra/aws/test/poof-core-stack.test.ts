@@ -65,3 +65,28 @@ describe('PoofCoreStack', () => {
     ]);
   });
 });
+
+describe('PoofCoreStack with a factory image', () => {
+  const t = Template.fromStack(
+    new PoofCoreStack(new App(), 'WithRuntime', {
+      stage: 'dev',
+      factoryImageTag: 'abc123',
+      env: { account: '111111111111', region: 'eu-north-1' },
+    }),
+  );
+
+  it('creates the factory runtime with the image, IAM role and no secrets in env vars', () => {
+    const runtimes = t.findResources('AWS::BedrockAgentCore::Runtime');
+    const [props] = Object.values(runtimes).map((r) => (r as { Properties: Record<string, unknown> }).Properties);
+    expect(props.AgentRuntimeName).toBe('poof_factory_dev');
+    expect(props.ProtocolConfiguration).toBe('HTTP');
+    expect(JSON.stringify(props.AgentRuntimeArtifact)).toContain(':abc123');
+    const env = props.EnvironmentVariables as Record<string, unknown>;
+    expect(Object.keys(env).sort()).toEqual(['CLAUDE_TOKEN_SECRET_ID', 'WORKSPACE_DIR']);
+    t.resourceCountIs('AWS::BedrockAgentCore::RuntimeEndpoint', 1);
+  });
+
+  it('skips the runtime when no image tag is given', () => {
+    template.resourceCountIs('AWS::BedrockAgentCore::Runtime', 0);
+  });
+});

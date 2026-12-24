@@ -130,3 +130,27 @@ Implementation decisions made while building phase 0:
   2. **Claude Sonnet 5 and Opus 5** return *"not available for this account"*, with `agreementAvailability: NOT_AVAILABLE`. This may be a FREE-plan restriction; re-check after the usage form.
 
   If the newest models stay unavailable, **D19 falls back to Claude Sonnet 4.6 on Bedrock (`eu.anthropic.claude-sonnet-4-6`)** for the chat orchestrator. The factory isn't affected, because it uses the Claude subscription.
+
+### Phase 1 build: factory core (2026-12-24)
+- **Bedrock retest (17:35):** the use-case form went through. The error changed from `ResourceNotFoundException` to **`ThrottlingException: Too many tokens per day, please wait before trying again.`** for `eu.anthropic.claude-sonnet-4-6` in eu-north-1. Per the owner's rules this counts as "any other error": stopped retrying and reported it. Nothing in AWS was changed. Poof now shows it as a separate `quota` status. Chat (phase 2) depends on it; the factory does not.
+- **D24, SSE instead of WebSocket for the worker.** No mid-run human prompts in phase 1, so the agent runs with `permissionMode: dontAsk` and a fixed tool allowlist (Read/Write/Edit/Glob/Grep/Bash/TodoWrite). `git push`, `git remote`, `gh` and web tools are denied.
+- **D25, the Claude token lives in Secrets Manager** (`poof/dev/claude-oauth-token`), created by CDK with a placeholder. Poof Settings writes it with `PutSecretValue`; only the runtime role can read it. The AgentCore Identity vault is skipped for now.
+- **D26, PUBLIC network mode** for the dev runtime, with IAM inbound auth.
+- **D27, the code gate is always on.** Approve = squash-merge and delete the branch; reject = close the PR. Changes made on GitHub are picked up by a 30-second poll (no webhooks on localhost).
+- **No plan gate in phase 1.** It comes with the WebSocket transport.
+- **Worker credential hygiene:**
+  - The GitHub token is minted per run and scoped to the one repo.
+  - It is removed from `.git/config` after the clone and used only for the final push.
+  - All command output is redacted for both tokens.
+  - The agent process gets only the Claude token.
+- **Commits are authored as the app bot** (`poof-emilgo25[bot]`), so GitHub attributes them to Poof.
+- **Runs interrupted by an API restart are marked `failed`.** Resuming them is out of scope for phase 1.
+- The worker image is ARM64 (`node:22-bookworm-slim` + git), runs as non-root, and is about 1.2 GB because of the bundled Claude Code binary. Deployed with `scripts/deploy-factory.sh` (build → ECR → `cdk deploy -c factoryImageTag=…`).
+
+### Phase 1 exit criterion met (2026-12-24)
+- The owner saved the Claude token in Poof Settings, which wrote it to Secrets Manager. Two runs on form-filler went through AgentCore end to end:
+  - "change the background color to red": **PR #1 squash-merged from Poof** (`4d44640`). The first verify failed because the repo's `lint` script called `next lint`, which Next.js 16 removed. In its fix round the agent switched the script to `oxlint`. Cost equivalent $0.31.
+  - "return to white background": PR #2 passed verify on the first try and was approved and merged (`af2ddfd`). Cost equivalent $0.10.
+- **Exit criterion met:** prompt in the shell → merged PR on a real repo.
+- **Fix:** the worker image set `NODE_ENV=production`, and it leaked into repo commands. `npm ci` can then skip devDependencies, and Next.js warns about a non-standard NODE_ENV. Repo commands now run with `NODE_ENV` removed (`childEnv()`), and the image no longer sets it.
+- **Observed:** the agent fixes broken tooling it finds along the way (the lint script). That is useful, but it goes beyond the request. The PR summary calls it out, so the code gate catches it. Consider a "stay in scope" setting later.

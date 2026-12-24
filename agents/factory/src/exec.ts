@@ -1,0 +1,55 @@
+import { spawn } from 'node:child_process';
+
+export interface ExecResult {
+  code: number;
+  output: string;
+}
+
+/** Replace every secret occurrence so tokens never reach events or logs. */
+export function redact(text: string, secrets: string[]): string {
+  return secrets.filter((s) => s.length >= 8).reduce((t, s) => t.split(s).join('***'), text);
+}
+
+/**
+ * Runs a shell command, capturing combined stdout+stderr. Never throws on a non-zero
+ * exit code; rejects only if the process can't start. Output is redacted.
+ */
+export function sh(
+  command: string,
+  opts: { cwd: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; secrets?: string[] },
+): Promise<ExecResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('bash', ['-lc', command], {
+      cwd: opts.cwd,
+      env: childEnv(opts.env),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    const onData = (d: Buffer) => {
+      output += d.toString();
+      if (output.length > 2_000_000) output = output.slice(-1_000_000);
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    const timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs ?? 15 * 60_000);
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? 1, output: redact(output, opts.secrets ?? []) });
+    });
+  });
+}
+
+/**
+ * Environment for repo commands (install, verify, git). The worker's own settings must not
+ * leak into the project's toolchain: NODE_ENV=production makes `npm ci` skip devDependencies
+ * and Next.js warn about a non-standard NODE_ENV.
+ */
+export function childEnv(extra?: NodeJS.ProcessEnv, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: '0', CI: '1', ...extra };
+  delete env.NODE_ENV;
+  return env;
+}

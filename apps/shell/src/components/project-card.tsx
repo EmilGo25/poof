@@ -1,4 +1,5 @@
-import { ExternalLink, FileWarning } from "lucide-react";
+import Link from "next/link";
+import { ExternalLink, FileWarning, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
@@ -44,6 +45,9 @@ export function ProjectCard({ project }: { project: Project }) {
         )}
       </CardContent>
       <CardFooter className="gap-2 border-t pt-4">
+        <Link href={`/projects/${project.slug}`} className={buttonVariants({ size: "sm", variant: "secondary" })}>
+          <Sparkles /> Factory
+        </Link>
         {prod && (
           <a href={prod.url} target="_blank" rel="noreferrer" className={buttonVariants({ size: "sm" })}>
             Open <ExternalLink />
