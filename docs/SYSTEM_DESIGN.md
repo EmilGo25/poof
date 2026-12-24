@@ -344,12 +344,12 @@ deploy:
 | Running apps | EC2 projects host (t4g.small) | Separate from Poof's host. Its role can pull only the project ECR repositories, read only the projects' parameters and secrets, and write only to the projects backup bucket. No access to Poof's secrets |
 | Public address | CloudFront per project | No domain yet. Each distribution sends a project header and a shared origin secret; Caddy routes by the header and refuses requests without the secret. Subdomains can replace this later |
 | Monitoring | CloudWatch, the D36 site-check Lambda (one check per project URL), the existing alerts topic | |
-| Per-project limit | AWS Budgets, one cost budget per project by tag | Alarm only, no budget actions |
+| Per-project cost | The `poof:project` tag on every resource, for Cost Explorer | A per-project budget was planned, but the CloudFormation `AWS::Budgets::Budget` type isn't available in eu-north-1, and the project can't create resources in us-east-1. Revisit (for example, Budgets API calls from Poof) once confirmed allowed |
 | Cost estimate | Public AWS price-list files | The Pricing API endpoints are outside the project Region |
 
 **Isolation.** Projects share one host and are separated by containers, one Docker network per project and per-project env files. That's acceptable for the owner's own projects (D1). A project that needs stronger isolation gets its own host, a later option behind the same spec.
 
-**Cost.** About $20 a month for the projects host (instance, disk, public IPv4). With two environments per project, a t4g.small (2 GiB) fits roughly two or three small projects; the next size up (t4g.medium) adds about $12 a month. Per project: $0.40 a month per secret, cents for ECR, S3 backups and CloudFront at pilot traffic, and a few build minutes per deploy. Budgets without actions cost nothing. Figures to confirm against current prices when it's built.
+**Cost.** About $20 a month for the projects host (instance, disk, public IPv4). With two environments per project, a t4g.small (2 GiB) fits roughly two or three small projects; the next size up (t4g.medium) adds about $12 a month. Per project: $0.40 a month per secret, cents for ECR, S3 backups and CloudFront at pilot traffic, and a few build minutes per deploy. Figures to confirm against current prices when it's built.
 
 **Phases.**
 
