@@ -16,7 +16,7 @@ export interface PoofCoreStackProps extends StackProps {
   /** The EC2 host (D34); omitted in tests that don't need it. */
   host?: { amiId?: string };
   /** GitHub Actions deploy role (D35); omitted in tests that don't need it. */
-  githubDeploy?: { repo: string; branch: string };
+  githubDeploy?: { repo: string; branch: string; ownerId: string; repoId: string };
 }
 
 /**
