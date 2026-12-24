@@ -1,5 +1,8 @@
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
+import { deploySchema } from './deploy.js';
+
+export * from './deploy.js';
 
 /**
  * Schema for `poof.yaml`, the per-project manifest (docs/SYSTEM_DESIGN.md §4.3, §11).
@@ -77,6 +80,7 @@ export const manifestSchema = z
         e2e: z.string().optional(),
       })
       .optional(),
+    deploy: deploySchema.optional(),
   })
   .refine((m) => !m.envs || m.envs.prod.port !== m.envs.qa.port, {
     message: 'prod and qa ports must differ',

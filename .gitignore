@@ -19,3 +19,4 @@ infra/aws/.factory-image-tag.*
 infra/aws/.host-ami.*
 infra/aws/outputs.*.json
 infra/aws/cdk.context.json
+infra/projects/cdk.context.json
