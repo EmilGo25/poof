@@ -62,6 +62,20 @@ describe('childEnv', () => {
     expect(env).toMatchObject({ PATH: '/bin', FOO: '1', CI: '1', GIT_TERMINAL_PROMPT: '0' });
     expect(env).not.toHaveProperty('NODE_ENV');
   });
+  it('strips AWS credentials and tokens but keeps the region', () => {
+    const env = childEnv(undefined, {
+      PATH: '/bin',
+      AWS_REGION: 'eu-north-1',
+      AWS_ACCESS_KEY_ID: 'AKIA…',
+      AWS_SECRET_ACCESS_KEY: 's',
+      AWS_SESSION_TOKEN: 't',
+      AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://169.254.170.23/v1/credentials',
+      AWS_CONTAINER_AUTHORIZATION_TOKEN: 'x',
+      CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-x',
+      GITHUB_TOKEN: 'ghs_x',
+    });
+    expect(Object.keys(env).sort()).toEqual(['AWS_REGION', 'CI', 'GIT_TERMINAL_PROMPT', 'PATH']);
+  });
   it('is what sh() runs commands with', async () => {
     process.env.NODE_ENV = 'production';
     const r = await sh('echo "[${NODE_ENV-unset}]"', { cwd: process.cwd() });

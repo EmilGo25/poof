@@ -1,6 +1,7 @@
 import { event, toSse, workerInvocationSchema } from '@poof/events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { check } from './check.js';
+import { isCredentialVar } from './exec.js';
 import { implement } from './implement.js';
 
 /**
@@ -67,5 +68,10 @@ const server = createServer((req, res) => {
   json(res, 404, { error: 'not found' });
 });
 
-server.listen(PORT, '0.0.0.0', () => console.log(JSON.stringify({ msg: 'poof factory worker listening', port: PORT })));
+server.listen(PORT, '0.0.0.0', () => {
+  // Names only, never values: shows how AgentCore hands credentials to the container, so we know
+  // what childEnv() must strip (security review, 2026-12-24).
+  const credentialVars = Object.keys(process.env).filter((k) => isCredentialVar(k));
+  console.log(JSON.stringify({ msg: 'poof factory worker listening', port: PORT, credentialVars }));
+});
 process.on('SIGTERM', () => server.close(() => process.exit(0)));

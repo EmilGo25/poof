@@ -115,7 +115,7 @@ Implementation decisions made while building phase 0:
 - **Project registration** reads `poof.yaml` from the repo if present: its ports and icon are used and the project is marked bootstrapped. Otherwise ports are allocated from 3010/3011 in steps of 10, and the bootstrap state is `pending`.
 - **API e2e tests use a separate `poof_test` database** (created if missing, then `prisma migrate deploy`). Prisma refuses `migrate reset` when an AI agent runs it, which is a good guard, so the tests are non-destructive.
 - **AWS (CDK):**
-  - Bootstrapped `aws://098859529743/eu-north-1` and deployed **`PoofCore-dev`**: an artifacts S3 bucket (TLS-only, no public access, 90-day expiry on `runs/`), the ECR repo `poof-factory-dev` (immutable tags, scan on push), and the IAM role `poof-agent-runtime-dev`.
+  - Bootstrapped the project account in `eu-north-1` and deployed **`PoofCore-dev`**: an artifacts S3 bucket (TLS-only, no public access, 90-day expiry on `runs/`), the ECR repo `poof-factory-dev` (immutable tags, scan on push), and the IAM role `poof-agent-runtime-dev`.
   - The role can be assumed only by `bedrock-agentcore.amazonaws.com` from this account and Region. It can call Bedrock only for `eu.anthropic.*` inference profiles.
   - The AgentCore runtimes themselves come in phase 1, once the worker image exists.
   - No AWS Budgets resource: the project's spend limit is managed in AWS Settings.
@@ -186,3 +186,17 @@ Implementation decisions made while building phase 0:
   - a production shell build proxying `/api/*` (health, 401, OAuth redirect and `Set-Cookie` all pass through);
   - all API tests.
 - **Connection check on AgentCore worked** ("poof ok", cost equivalent $0.03, 50 s including cold start). It showed that tokens from `claude setup-token` don't report a plan name, so the auth line said "NOT a Claude subscription" even though it was one (OAuth token, no API key, first-party API). Fixed: an OAuth token source now counts as a subscription, with the plan shown as "plan not reported".
+
+### Security review and fixes before hosting (2026-12-24)
+- The owner asked whether Poof was safe to deploy and whether it had been checked deeply. Honest answer: no deep review had been done, only targeted measures. A focused review found:
+  1. **The public setup callback could replace the GitHub App credentials.** A stranger could run GitHub's manifest flow with their own app and point it at the callback. **Fixed:** the callback refuses when an app exists (409), and the setup routes return 404 when `POOF_SETUP_ENABLED=false` (hosted).
+  2. **The owner was matched by GitHub login.** A login can be renamed and then registered by someone else. **Fixed:** the owner is matched by numeric id (`POOF_OWNER_GITHUB_ID`, required) at login, and the guard rejects any session for another id.
+  3. **Repo install and verify scripts inherited the worker's AWS role credentials**, which can read Poof's secrets. **Fixed:** `childEnv()` strips AWS credential variables, container-credential endpoints and known token variables. The worker now logs the names (not values) of the credential variables AgentCore provides, to confirm nothing else exposes them.
+  4. **Accepted risk:** the agent's Bash can read `CLAUDE_CODE_OAUTH_TOKEN`, and the worker has open egress, so a prompt injection could exfiltrate it. The full fix is VPC mode plus an egress allowlist proxy, which costs money. Revisit when the factory runs untrusted input.
+  5. **Fixed:** baseline security headers on the API (nosniff, frame deny, no-referrer, no-store, no x-powered-by) and on the shell (CSP, frame deny, nosniff, referrer and permissions policy, HSTS when hosted).
+  6. **Not changed:** `npm audit` reports 4 high findings, all inside the Prisma CLI (`effect`, `mysql2`), not reachable at runtime. Upgrade Prisma when fixed. The long-lived Render AWS key is mitigated by least privilege, rotation and Render 2FA.
+- **Follow-up on 3, the fix is only partial.** After deploying, the worker's startup log showed that AgentCore passes **no credential env vars** into the container (only `AWS_EXECUTION_ENV` and `AWS_DNS_SUFFIX`). The role's credentials must come from a metadata endpoint inside the microVM, and any process can query it. Stripping env vars is still right, but repo and dependency code can still get the role's credentials, and with them read Poof's agent secrets.
+  - Treated as part of the accepted risk in 4.
+  - Options to close it later: run repo commands as a separate user with the metadata address blocked (needs root or NET_ADMIN at container start, unclear if AgentCore allows it), VPC mode with egress control, or narrowing the role to only the secret of the run's connection.
+- Connection check after the deploy: the auth line now correctly reads "Claude subscription (plan not reported)"; cost equivalent $0.03.
+- Recommended next: an independent review that doesn't start from these conclusions.

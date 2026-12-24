@@ -41,8 +41,9 @@ export class AuthController {
       return;
     }
     const user = await this.github.userFromOAuthCode(code, this.callbackUrl);
-    if (user.login.toLowerCase() !== this.config.ownerLogin.toLowerCase()) {
-      // Single-user POC (D1): only the configured owner may log in.
+    if (user.id !== this.config.ownerGithubId) {
+      // Single-user POC (D1): only the owner may log in, matched by GitHub's permanent user id
+      // (a login can be renamed and then registered by someone else).
       res.redirect(`${this.config.shellOrigin}/?error=not_owner`);
       return;
     }

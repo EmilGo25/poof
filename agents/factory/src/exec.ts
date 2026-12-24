@@ -46,10 +46,22 @@ export function sh(
 /**
  * Environment for repo commands (install, verify, git). The worker's own settings must not
  * leak into the project's toolchain: NODE_ENV=production makes `npm ci` skip devDependencies
- * and Next.js warn about a non-standard NODE_ENV.
+ * and Next.js warn about a non-standard NODE_ENV; credentials are removed (see below).
  */
 export function childEnv(extra?: NodeJS.ProcessEnv, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: '0', CI: '1', ...extra };
   delete env.NODE_ENV;
+  // The repo's scripts and every dependency's install script run here. They must not inherit
+  // the runtime role's AWS credentials (which can read Poof's secrets) or any other token.
+  for (const k of Object.keys(env)) if (isCredentialVar(k)) delete env[k];
   return env;
+}
+
+/** Env vars that carry or locate credentials: AWS keys / container credential endpoints, tokens. */
+export function isCredentialVar(name: string): boolean {
+  return (
+    (name.startsWith('AWS_') && name !== 'AWS_REGION' && name !== 'AWS_DEFAULT_REGION') ||
+    name.startsWith('ECS_CONTAINER_METADATA') ||
+    /^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN)$/.test(name)
+  );
 }

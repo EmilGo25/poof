@@ -30,6 +30,8 @@ Environment variables:
 | `HOST` | `0.0.0.0` |
 | `DATABASE_URL` | Render Postgres internal URL |
 | `POOF_OWNER_GITHUB_LOGIN` | `EmilGo25` |
+| `POOF_OWNER_GITHUB_ID` | your numeric GitHub user id (same value as in your local `apps/api/.env`) |
+| `POOF_SETUP_ENABLED` | `false` (the GitHub App is created once, locally; the setup routes are public) |
 | `SHELL_ORIGIN` | `https://<shell>` |
 | `API_ORIGIN` | `https://<shell>/api` |
 | `POOF_GITHUB_APP_FILE` | `/etc/secrets/github-app.json` |
@@ -78,7 +80,18 @@ secret), invoke the `poof_factory_dev` runtime, and call Bedrock Claude for the 
 GitHub → Settings → Developer settings → GitHub Apps → `poof-emilgo25` → **Callback URL**:
 add `https://<shell>/api/auth/github/callback` (keep the localhost one for local dev).
 
-## 6. After the first deploy
+## 6. Security checklist
+
+- Turn on 2FA for your Render account (it holds the AWS key, the GitHub App key and the database).
+- Rotate the `poof-render-dev` access key now and then (IAM → user → Security credentials).
+- `POOF_SETUP_ENABLED=false` and `POOF_OWNER_GITHUB_ID` must be set (the API refuses to start without the id).
+- Accepted risk (journal, 2026-12-24): the coding agent can read its own Claude token through Bash,
+  and the worker has open internet access, so a prompt injection in a repo file could exfiltrate
+  the token. Likewise, a malicious dependency's install script could reach the worker role's
+  credentials through AgentCore's metadata endpoint and read Poof's agent secrets. Revoke the
+  token on claude.ai and replace it in Connections if you suspect that.
+
+## 7. After the first deploy
 
 - Open `https://<shell>` and log in with GitHub.
 - The Render database starts empty: register form-filler again and add the agent connection

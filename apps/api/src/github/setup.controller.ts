@@ -1,4 +1,4 @@
-import { Controller, Get, Header, Inject, Query, Req, Res } from '@nestjs/common';
+import { Controller, Get, Header, Inject, NotFoundException, Query, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { checkState, issueState } from '../auth/oauth-state.js';
 import { Public } from '../auth/public.decorator.js';
@@ -51,6 +51,7 @@ export class SetupController {
   @Get()
   @Header('Content-Type', 'text/html; charset=utf-8')
   async start(@Res({ passthrough: true }) res: Response): Promise<string> {
+    this.assertEnabled();
     const existing = await this.store.get();
     if (existing) {
       return `<!doctype html><meta charset="utf-8"><title>Poof setup</title>
@@ -76,6 +77,13 @@ export class SetupController {
     @Query('code') code?: string,
     @Query('state') state?: string,
   ): Promise<void> {
+    this.assertEnabled();
+    // Never replace an existing app: the routes are public, so a stranger could otherwise run
+    // GitHub's manifest flow with their own app and point it at this callback.
+    if (await this.store.get()) {
+      res.status(409).send('A GitHub App is already configured. Remove ~/.poof/github-app.json locally to start over.');
+      return;
+    }
     if (!code || !checkState(req, res, STATE_COOKIE, state)) {
       res.status(400).send('Invalid or expired setup state. Start again at /setup/github-app.');
       return;
@@ -84,5 +92,9 @@ export class SetupController {
     await this.store.save(creds);
     // Next: install the app on the repositories Poof should manage.
     res.redirect(`${creds.html_url}/installations/new`);
+  }
+
+  private assertEnabled(): void {
+    if (!this.config.setupEnabled) throw new NotFoundException();
   }
 }

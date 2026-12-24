@@ -19,6 +19,10 @@ export interface PoofConfig {
   shellOrigin: string;
   apiOrigin: string;
   ownerLogin: string;
+  /** GitHub's permanent numeric user id of the owner; logins can be renamed and re-registered. */
+  ownerGithubId: number;
+  /** GitHub App manifest setup routes. Off when hosted: the app is created once, locally. */
+  setupEnabled: boolean;
   poofHome: string;
   /** GitHub App credentials file; on Render a read-only secret file (/etc/secrets/github-app.json). */
   githubAppFile: string;
@@ -46,6 +50,8 @@ export function loadConfig(): PoofConfig {
     shellOrigin: process.env.SHELL_ORIGIN ?? 'http://localhost:4000',
     apiOrigin,
     ownerLogin: required('POOF_OWNER_GITHUB_LOGIN'),
+    ownerGithubId: positiveInt('POOF_OWNER_GITHUB_ID'),
+    setupEnabled: process.env.POOF_SETUP_ENABLED !== 'false',
     poofHome,
     githubAppFile: process.env.POOF_GITHUB_APP_FILE ?? `${poofHome}/github-app.json`,
     secureCookies: apiOrigin.startsWith('https://'),
@@ -62,3 +68,9 @@ export function loadConfig(): PoofConfig {
 }
 
 export const CONFIG = Symbol('POOF_CONFIG');
+
+function positiveInt(name: string): number {
+  const n = Number(required(name));
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer`);
+  return n;
+}

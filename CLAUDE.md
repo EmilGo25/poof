@@ -4,6 +4,7 @@ Personal gateway + software factory for private AI projects. The design is in `d
 
 - AWS: profile `poof`, project Region `eu-north-1`. Create all AWS resources there.
 - Record every product/architecture decision in `journal.md` (append-only, dated), and update `docs/SYSTEM_DESIGN.md` when a decision changes the design.
+- The repo is public. Never write credentials, tokens, keys, secret values, AWS account IDs, full ARNs, bucket/secret name suffixes, emails, GitHub numeric IDs, or IP addresses into `journal.md`, docs or code. Describe them instead ("the project account", "the factory runtime ARN from the CDK output"). Scan before every commit.
 
 <!-- BEGIN AWS Agent Toolkit rules -->
 # AWS Guidance for the new AWS experience

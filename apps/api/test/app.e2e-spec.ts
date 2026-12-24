@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import cookieParser from 'cookie-parser';
 import { mkdtempSync } from 'node:fs';
@@ -8,10 +9,12 @@ import request from 'supertest';
 import { App } from 'supertest/types.js';
 import { SESSION_COOKIE, SessionService } from '../src/auth/session.service.js';
 import { GitHubService, type InstallationRepo } from '../src/github/github.service.js';
+import { applyHttpSecurity } from '../src/http-security.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
 
 process.env.DATABASE_URL = 'postgresql://poof:poof@localhost:5433/poof_test';
 process.env.POOF_OWNER_GITHUB_LOGIN = 'owner';
+process.env.POOF_OWNER_GITHUB_ID = '1';
 process.env.POOF_HOME = mkdtempSync(join(tmpdir(), 'poof-e2e-'));
 
 const repo = (name: string): InstallationRepo => ({
@@ -44,7 +47,8 @@ describe('Poof API (e2e)', () => {
       .overrideProvider(GitHubService)
       .useValue(fakeGitHub)
       .compile();
-    app = moduleRef.createNestApplication();
+    app = moduleRef.createNestApplication<NestExpressApplication>();
+    applyHttpSecurity(app as unknown as NestExpressApplication);
     app.use(cookieParser());
     await app.init();
     await app.get(PrismaService).project.deleteMany();
@@ -54,6 +58,17 @@ describe('Poof API (e2e)', () => {
 
   afterAll(async () => {
     await app.close();
+  });
+
+  it('rejects a valid session that belongs to another GitHub account', async () => {
+    const token = await app.get(SessionService).create({ githubUserId: 2, githubLogin: 'owner' });
+    await request(app.getHttpServer()).get('/projects').set('Cookie', `${SESSION_COOKIE}=${token}`).expect(401);
+  });
+
+  it('sends basic security headers', async () => {
+    const res = await request(app.getHttpServer()).get('/health');
+    expect(res.headers).toMatchObject({ 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' });
+    expect(res.headers).not.toHaveProperty('x-powered-by');
   });
 
   it('GET /health is public and reports setup status', async () => {

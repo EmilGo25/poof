@@ -1,21 +1,29 @@
 import { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import { event, toSse, type WorkerInvocation } from '@poof/events';
 import cookieParser from 'cookie-parser';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import request from 'supertest';
 import { App } from 'supertest/types.js';
 import { SESSION_COOKIE, SessionService } from '../src/auth/session.service.js';
 import { GitHubService } from '../src/github/github.service.js';
+import { applyHttpSecurity } from '../src/http-security.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
 import { SECRET_STORE } from '../src/agents/secret-store.js';
 import { WORKER_CLIENT } from '../src/runs/worker.client.js';
 
 process.env.DATABASE_URL = 'postgresql://poof:poof@localhost:5433/poof_test';
 process.env.POOF_OWNER_GITHUB_LOGIN = 'owner';
+process.env.POOF_OWNER_GITHUB_ID = '1';
 process.env.POOF_HOME = mkdtempSync(join(tmpdir(), 'poof-e2e-'));
+// An already-configured GitHub App (fake values).
+writeFileSync(
+  join(process.env.POOF_HOME, 'github-app.json'),
+  JSON.stringify({ id: 1, slug: 'poof-owner', client_id: 'x', client_secret: 'x', pem: 'x', html_url: 'https://github.com/apps/poof-owner' }),
+);
 
 const invocations: WorkerInvocation[] = [];
 let outcome: 'pr_opened' | 'no_changes' | 'failed' = 'pr_opened';
@@ -85,7 +93,8 @@ describe('Runs (e2e)', () => {
       .overrideProvider(SECRET_STORE)
       .useValue(fakeSecrets)
       .compile();
-    app = moduleRef.createNestApplication();
+    app = moduleRef.createNestApplication<NestExpressApplication>();
+    applyHttpSecurity(app as unknown as NestExpressApplication);
     app.use(cookieParser());
     await app.init();
     const prisma = app.get(PrismaService);
@@ -218,6 +227,11 @@ describe('Runs (e2e)', () => {
     const b = await http().post('/runs').set('Cookie', cookie).send({ projectSlug: 'app', prompt: 'break it' });
     const failed = await waitFor(() => getRun(b.body.id), (r) => r.state === 'failed');
     expect(failed.error).toContain('Add clear button');
+  });
+
+  it('never replaces an existing GitHub App through the public setup callback', async () => {
+    const res = await http().get('/setup/github-app/callback?code=attacker&state=s').set('Cookie', '__poof_manifest_state=s');
+    expect(res.status).toBe(409);
   });
 
   it('validates input and requires the owner', async () => {
