@@ -269,3 +269,4 @@ Implementation decisions made while building phase 0:
 - Checked that every service Publish needs is on the project's free plan (CodeBuild, CloudFormation, Budgets, EventBridge, Step Functions, RDS, AgentCore, CloudFront).
 - The owner asked for **a dedicated UI showing every stage from start to deployed**: a per-project Publish page with a live pipeline view, per-stage logs, the approval panel, live status and history with rollback.
 - No domain yet: one CloudFront distribution per project on a separate projects host. Pilot: form-filler.
+- **QA environments:** the owner chose a **QA environment per project as another container** on the projects host (separate container, network and database; own CloudFront address), over throwaway per-PR Lambda MicroVMs. Merges go to QA, e2e runs there, and the owner promotes the same image to prod. MicroVMs stay an option for later.
