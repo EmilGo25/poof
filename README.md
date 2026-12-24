@@ -42,8 +42,11 @@ npm run test:e2e -w @poof/api                  # API e2e against the poof_test d
 
 ## AWS
 
+Deploys normally go through CI (merge to `main`) or `scripts/deploy-host.sh`. By hand, name the profile
+(cdk.json deliberately has none, so CI can use its own credentials):
+
 ```bash
 cd infra/aws
-npx cdk diff
-npx cdk deploy PoofCore-dev
+npx cdk diff --profile poof
+npx cdk deploy PoofCore-dev --profile poof
 ```

@@ -1,6 +1,5 @@
 {
   "app": "npx tsx bin/poof.ts",
-  "profile": "poof",
   "context": {
     "stage": "dev"
   }
