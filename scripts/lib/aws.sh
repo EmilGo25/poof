@@ -10,6 +10,13 @@ else
   cdk_profile() { echo "--profile $PROFILE"; }
 fi
 
+# The account CDK deploys into, resolved explicitly: the CDK CLI doesn't reliably set
+# CDK_DEFAULT_ACCOUNT in CI, and the stack's lookups need a concrete account. Fails loudly
+# with the real AWS error if credentials are missing.
+POOF_AWS_ACCOUNT="$(aws sts get-caller-identity --query Account --output text)" \
+  || { echo "couldn't resolve the AWS account (check credentials)" >&2; exit 1; }
+export POOF_AWS_ACCOUNT
+
 deploy_param_get() {
   aws ssm get-parameter --name "/poof/$STAGE/deploy/$1" --query Parameter.Value --output text 2>/dev/null || true
 }

@@ -31,6 +31,6 @@ new PoofCoreStack(app, `PoofCore-${stage}`, {
   factoryImageTag,
   host,
   githubDeploy,
-  env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: 'eu-north-1' },
+  env: { account: process.env.POOF_AWS_ACCOUNT ?? process.env.CDK_DEFAULT_ACCOUNT, region: 'eu-north-1' },
   terminationProtection: stage === 'prod',
 });
