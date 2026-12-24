@@ -24,12 +24,18 @@ common=(--network "$NET" --restart unless-stopped --log-opt max-size=10m --log-o
 
 docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
 
-# Postgres: long-lived, only (re)created when missing or stopped.
+# Health checks: a container that stops answering is marked unhealthy and poof-heal.timer
+# restarts it (Docker itself only restarts containers that exit).
+health=(--health-interval 30s --health-timeout 10s --health-retries 3 --health-start-period 60s)
+node_probe() { echo "node -e \"fetch('http://localhost:$1').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""; }
+
+# Postgres: long-lived, only (re)created when missing, stopped, or from before health checks.
 mkdir -p "$DATA_DIR/pg"
-if ! running $P-postgres; then
+if ! running $P-postgres || [ "$(docker inspect -f '{{if .Config.Healthcheck}}yes{{end}}' $P-postgres 2>/dev/null)" != "yes" ]; then
   log "starting postgres"
   docker rm -f $P-postgres >/dev/null 2>&1 || true
-  docker run -d --name $P-postgres --network-alias db "${common[@]}" \
+  docker run -d --name $P-postgres --network-alias db "${common[@]}" "${health[@]}" \
+    --health-cmd "pg_isready -U poof -d poof" \
     --env-file "$ENV_DIR/db.env" -v "$DATA_DIR/pg:/var/lib/postgresql/data" "$PG_IMAGE" >/dev/null
 fi
 for i in $(seq 1 60); do
@@ -46,9 +52,10 @@ replace() {
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker run -d --name "$name" "${common[@]}" "$@" "$image" >/dev/null
 }
-replace $P-api "$API_IMAGE" --network-alias api --env-file "$ENV_DIR/api.env" \
+replace $P-api "$API_IMAGE" --network-alias api --env-file "$ENV_DIR/api.env" "${health[@]}" \
+  --health-cmd "$(node_probe 4001/health)" \
   -v "$ENV_DIR/github-app.json:/etc/poof/github-app.json:ro"
-replace $P-shell "$SHELL_IMAGE" --network-alias shell
+replace $P-shell "$SHELL_IMAGE" --network-alias shell "${health[@]}" --health-cmd "$(node_probe 3000/)"
 replace $P-caddy "$CADDY_IMAGE" -p "$HTTP_PORT:80" -v "$ENV_DIR/Caddyfile:/etc/caddy/Caddyfile:ro"
 # Caddy re-reads its config on restart only.
 docker restart $P-caddy >/dev/null

@@ -209,3 +209,52 @@ describe('PoofCoreStack with the GitHub deploy role', () => {
     }
   });
 });
+
+describe('PoofCoreStack monitoring', () => {
+  const t = Template.fromStack(
+    new PoofCoreStack(new App(), 'WithMonitoring', {
+      stage: 'dev',
+      factoryImageTag: 'abc123',
+      host: { amiId: 'ami-12345678' },
+      env: { account: '111111111111', region: 'eu-north-1' },
+    }),
+  );
+  const alarms = () =>
+    Object.values(t.findResources('AWS::CloudWatch::Alarm')).map(
+      (a) => (a as { Properties: Record<string, unknown> }).Properties,
+    );
+  const byName = (name: string) => alarms().find((a) => a.AlarmName === name)!;
+
+  it('sends every alarm (and its recovery) to the alerts topic, with no subscription in the template', () => {
+    t.hasResourceProperties('AWS::SNS::Topic', { TopicName: 'poof-alerts-dev' });
+    t.resourceCountIs('AWS::SNS::Subscription', 0);
+    for (const a of alarms()) {
+      expect(JSON.stringify(a.AlarmActions)).toContain('Alerts');
+      expect(JSON.stringify(a.OKActions)).toContain('Alerts');
+    }
+  });
+
+  it('reboots the host on instance check failure and recovers it on system check failure', () => {
+    expect(JSON.stringify(byName('poof-dev-host-instance-check').AlarmActions)).toContain(':ec2:reboot');
+    expect(JSON.stringify(byName('poof-dev-host-system-check').AlarmActions)).toContain(':ec2:recover');
+  });
+
+  it('alarms when the outside-in site check fails or stops reporting', () => {
+    const site = byName('poof-dev-site-down');
+    expect(site).toMatchObject({ Namespace: 'Poof', MetricName: 'SiteHealthy', TreatMissingData: 'breaching', EvaluationPeriods: 2 });
+    t.hasResourceProperties('AWS::Events::Rule', { ScheduleExpression: 'rate(5 minutes)' });
+    const policies = JSON.stringify(t.findResources('AWS::IAM::Policy'));
+    expect(policies).toContain('"cloudwatch:namespace":"Poof"');
+  });
+
+  it('alarms on factory runtime system errors, errors and throttles, and keeps its logs 30 days', () => {
+    for (const m of ['systemerrors', 'errors', 'throttles']) expect(byName(`poof-dev-factory-${m}`)).toBeDefined();
+    expect(JSON.stringify(t.findResources('Custom::LogRetention'))).toContain('"RetentionInDays":30');
+  });
+
+  it('protects the host from termination without touching its disk mapping (no replacement)', () => {
+    t.hasResourceProperties('AWS::EC2::Instance', { DisableApiTermination: true });
+    const [instance] = Object.values(t.findResources('AWS::EC2::Instance'));
+    expect(JSON.stringify(instance)).not.toContain('DeleteOnTermination');
+  });
+});

@@ -189,8 +189,10 @@ UNIT`,
       role,
       userData,
       blockDevices: [{ deviceName: '/dev/xvda', volume: ec2.BlockDeviceVolume.ebs(20, { volumeType: ec2.EbsDeviceVolumeType.GP3, encrypted: true }) }],
-      // The instance holds the database: don't let a stray `cdk deploy` swap it out on AMI updates.
-      disableApiTermination: !ephemeral,
+      // The disk holds the database. The instance can't be terminated by accident (turn this off
+      // first to remove it), and scripts/deploy-host.sh sets the disk to survive termination via
+      // the EC2 API: changing DeleteOnTermination here shows as a possible instance replacement.
+      disableApiTermination: true,
     });
     // Containers sit one network hop behind the host, so IMDSv2 needs a hop limit of 2 for the
     // API container to get the instance role's credentials.

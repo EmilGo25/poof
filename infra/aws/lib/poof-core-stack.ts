@@ -7,6 +7,7 @@ import * as s3 from 'aws-cdk-lib/aws-s3';
 import type { Construct } from 'constructs';
 import { GithubDeploy } from './github-deploy.js';
 import { PoofHost } from './host.js';
+import { PoofMonitoring } from './monitoring.js';
 
 export interface PoofCoreStackProps extends StackProps {
   /** dev now; prod becomes a second AWS project at the hosted phase (D13). */
@@ -33,6 +34,7 @@ export class PoofCoreStack extends Stack {
   readonly claudeToken: secretsmanager.Secret;
   /** Set when the factory runtime is deployed. */
   factoryRuntimeArn?: string;
+  factoryRuntimeId?: string;
 
   constructor(scope: Construct, id: string, props: PoofCoreStackProps) {
     super(scope, id, props);
@@ -167,6 +169,7 @@ export class PoofCoreStack extends Stack {
         description: 'Always points at the latest factory runtime version',
       });
       this.factoryRuntimeArn = runtime.attrAgentRuntimeArn;
+      this.factoryRuntimeId = runtime.attrAgentRuntimeId;
       new CfnOutput(this, 'FactoryRuntimeArn', { value: runtime.attrAgentRuntimeArn });
       new CfnOutput(this, 'FactoryEndpointName', { value: endpoint.name });
     }
@@ -219,6 +222,13 @@ export class PoofCoreStack extends Stack {
         amiId: props.host.amiId,
       });
     }
+
+    new PoofMonitoring(this, 'Monitoring', {
+      stage,
+      factoryRuntime:
+        this.factoryRuntimeArn && this.factoryRuntimeId ? { arn: this.factoryRuntimeArn, id: this.factoryRuntimeId } : undefined,
+      host: host ? { instanceId: host.instance.instanceId, url: `https://${host.distribution.distributionDomainName}` } : undefined,
+    });
 
     if (props.githubDeploy) {
       new GithubDeploy(this, 'GithubDeploy', { stage, ...props.githubDeploy, hostInstanceArn: host?.instanceArn });
