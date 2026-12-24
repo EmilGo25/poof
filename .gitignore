@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.next/
+out/
+coverage/
+cdk.out/
+.env
+.env.*
+!.env.example
+*.pem
+*.log
+.DS_Store
+.turbo/
+__pycache__/
+.venv/

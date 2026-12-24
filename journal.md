@@ -1,0 +1,95 @@
+# Poof — Decision Journal
+
+An append-only log of decisions, newest at the bottom. Each entry says what was decided, why, and what it affects. The current design is in [`docs/SYSTEM_DESIGN.md`](docs/SYSTEM_DESIGN.md). Its decisions table (§1.1) uses the same D-numbers.
+
+---
+
+## 2026-12-24 — Session 1: from idea to phase 0
+
+### Starting point: the vision
+Poof is a personal gateway for private AI projects:
+- **R1 Gateway:** a home page that lists the projects; picking one opens its UI.
+- **R2 Chat:** a chat that uses the projects as tools through MCP wrappers.
+- **R3 Factory:** a shared software factory. It drives the owner's authenticated coding model (Claude Code on a Claude subscription first) through the full SDLC, with human approval, through to production deploy.
+- **R4 Poof widget:** a fixed circle injected into every project. It opens a mini factory ("poof") scoped to that project.
+- **R5:** runs on AWS Bedrock AgentCore.
+- **R6:** supports mobile.
+
+### Research: prior art (design v0.1)
+Researched open-source projects with similar ideas. Nothing combines all four pillars. What we borrow:
+- **OpenHands:** event-stream model of a run, sandboxed runtime.
+- **Open SWE (LangChain):** the PR as the approval surface, a safety-net PR, iterating by comment.
+- **vibe-kanban:** task/attempt model, local worktree and process management.
+- **claudecodeui, Happy/HAPI:** mobile UX for Claude Code sessions and push approvals. claudecodeui is AGPL, so ideas only.
+- **stagewise, react-grab:** in-app element picker and page-context capture. This is the model for the poof widget.
+- **AWS sample "Claude Code on AgentCore":** worker image with Claude Code + Agent SDK + git, and a microVM per session.
+- **ContextForge, mcp-gateway-registry:** MCP federation (kept as a fallback reference).
+- **Backstage:** per-project catalog manifest, which became `poof.yaml`.
+
+Core architecture choices in v0.1:
+- One factory engine behind three entry points: shell, chat and widget.
+- An SDLC state machine with human gates.
+- A Claude subscription token (`claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN`), with `ANTHROPIC_API_KEY` unset so it doesn't take precedence.
+- Projects own their CI/CD; Poof only merges and promotes.
+
+Flagged a policy risk: Anthropic expects subscription auth to be *individual use*. Products for others should use API keys. → Resolved by D1.
+
+### Review #1 (design v0.2)
+- **D1 — Single user (owner only) for the POC.** Keeps subscription use within individual-use terms and simplifies auth.
+- **D2 — Hosting on Render, a subdomain per project.** *(Superseded the same day by D2′ below.)*
+- **D3 — GitHub first, behind a `GitProvider` abstraction**, so GitLab can be added later.
+- **D4 — A project opens on its own origin**, not embedded in an iframe. Iframes break many apps' auth and cookies.
+- **D5 — Merged PRs go to a dev/QA environment and must pass tests there before prod.** This added a third gate: prod promotion.
+- **D6 — AWS AgentCore Gateway** (managed) for MCP, rather than a self-hosted gateway.
+- **D7 — AWS from the start.** No AWS-free local mode.
+
+### Review #2 (design v0.3)
+- **D2′ — Localhost only for now, ports instead of subdomains.** Consequences:
+  - Everything AWS-side talks to the laptop outbound only: a WebSocket stream to the runtime, polling GitHub instead of webhooks.
+  - QA and prod are local instances managed by a process supervisor (`LocalTarget`).
+  - QA e2e tests run locally, because AWS can't reach localhost.
+  - Real mobile use waits for hosting.
+- **D8 — The run state machine lives in the Poof API + Postgres**, not Step Functions. One source of truth, and no cross-cloud callbacks.
+- **D9 — Login with GitHub.** One GitHub App handles both owner login and per-repo installation tokens for the factory.
+- **D10 — Existing projects have no tests.** Each project gets a *bootstrap run* that adds `poof.yaml`, Playwright smoke tests and the widget tag. Until then a smoke-crawl fallback is used.
+- **D11 — Existing projects only.** No "create project" flow yet.
+- **D12 — Prod promotion always needs manual approval in the POC.**
+
+### Review #3 (design v0.4)
+- **D13 — One AWS account (project) now**, split into dev and prod when we move to hosting. CDK stacks are parametrized by stage from day 1 so the split stays cheap.
+- **D14 — Some projects need docker compose.** `LocalTarget` supports `process`, `compose` and `hybrid` runtimes:
+  - each environment is its own compose project (`-p poof-<project>-<env>`);
+  - a generated override resets host ports (`!reset`);
+  - each environment gets its own `.env` under `~/.poof/secrets`.
+- **D15 — Stack follows the owner's recent repos** (form-filler, blindbench, prompt-craft-arena): Next.js + Tailwind + shadcn for the shell, NestJS + Prisma for the API, npm workspaces, pg-boss for jobs (no Redis). Observed: prompt-craft-arena already has Playwright and Vitest, so the bootstrap run must detect and reuse existing tests.
+- Explained the **local tool bridge** for chat on localhost: tool calls are sent back to the local API, which runs them.
+
+### Review #4 (design v0.5)
+- **D16 — Chat on localhost uses the local tool bridge.**
+- **D17 — The chat orchestrator is LangGraph (Python) on AgentCore Runtime.** The chat is an agentic system in its own right.
+  - Why Python: `AgentCoreMemorySaver` (`langgraph-checkpoint-aws`) is Python-only. We need a checkpointer in AWS because local Postgres is unreachable from AWS.
+  - The tool bridge is implemented with LangGraph `interrupt()` and `Command(resume=…)`. Confirmation cards use the same mechanism.
+  - Later, the bridge is replaced by an MCP client pointed at AgentCore Gateway.
+  - The factory stays on the Claude Agent SDK.
+  - Constraint: the Claude subscription token can't be used from LangChain.
+- **D18 — Pilot project: form-filler** (Next.js, process runtime, no DB). Its `start` script hard-codes `-p 3000`, so Poof overrides the port.
+
+### Review #5 (design v0.6)
+- **D19 — The chat model is Claude on Bedrock** (`ChatBedrockConverse`), authenticated with the runtime's IAM role. The factory keeps the subscription, and that's where most tokens go.
+- **D20 — QA and prod share project secrets for now** (e.g. one `ANTHROPIC_API_KEY`). The layout already supports separate keys later.
+- **D21 — form-filler ports:** prod `:3010`, QA `:3011`; `:3000` stays free for dev.
+- Default taken: e2e tests mock the LLM; one `@live` test runs in QA before the prod gate.
+
+### AWS setup
+- **D22 — AWS Region `eu-north-1`, CLI profile `poof`.**
+  - The project uses the *new AWS experience*. A service control policy denies other Regions (verified: AgentCore in `eu-central-1` → explicit deny).
+  - Verified: AgentCore Runtime answers in `eu-north-1`, and Bedrock offers Claude through `eu.*` and `global.*` inference profiles. We use `eu.*` to keep data in the EU.
+  - The project is on the FREE plan: $100 credits until 2027-06-24. Bedrock, AgentCore, ECR, S3, CodeBuild, CloudFormation, Secrets Manager, KMS and CloudWatch are all on the free-plan list.
+  - IAM Identity Center is **not** available, so local credentials come from `aws login` (12 h, renewable for 90 days).
+- Installed AWS CLI v2.44.8 and the AWS Agent Toolkit (AWS MCP server in `~/.claude.json` with `AWS_MCP_PROXY_PROFILES=poof`). Added the AWS new-experience rules to `CLAUDE.md`.
+- **Guidance level for the agent: MEDIUM** (saved in `CLAUDE.md`).
+- Open item: actually calling Claude on Bedrock (model access on the free plan) still needs to be verified.
+
+### Process
+- **D23 — Keep this journal.** Every decision is appended here with its date and rationale. `docs/SYSTEM_DESIGN.md` is updated when a decision changes the design.
+- **Phase 0 started** on branch `phase-0`.
