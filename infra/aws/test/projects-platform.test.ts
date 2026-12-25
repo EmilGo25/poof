@@ -160,3 +160,9 @@ describe('core stack with projects', () => {
     expect(flat(roles.map((r) => r.Properties.ManagedPolicyArns))).toContain('policy/poof-projects-control-dev');
   });
 });
+
+describe('projects host snapshots', () => {
+  it('tags the projects host for the hourly snapshot policy', () => {
+    t.hasResourceProperties('AWS::EC2::Instance', { Tags: Match.arrayWith([{ Key: 'poof:snapshots', Value: 'hourly' }]) });
+  });
+});

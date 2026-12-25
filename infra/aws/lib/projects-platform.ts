@@ -1,4 +1,4 @@
-import { CfnOutput, Duration, Fn, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
+import { CfnOutput, Duration, Fn, RemovalPolicy, Stack, Tags, type StackProps } from 'aws-cdk-lib';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
 import * as codebuild from 'aws-cdk-lib/aws-codebuild';
@@ -23,6 +23,7 @@ import {
   platformOriginSecretName,
   platformParamPrefix,
   projectStackName,
+  SNAPSHOT_TAG,
 } from '../../projects/lib/names.js';
 
 export interface PoofProjectsStackProps extends StackProps {
@@ -198,6 +199,8 @@ SCRIPT`,
       // Project databases live on this disk (see the host in host.ts for the same reasoning).
       disableApiTermination: true,
     });
+    // Hourly snapshots come from the core stack's Data Lifecycle Manager policy (snapshots.ts).
+    Tags.of(instance).add(SNAPSHOT_TAG.key, SNAPSHOT_TAG.value);
     (instance.node.defaultChild as ec2.CfnInstance).addPropertyOverride('MetadataOptions', {
       HttpTokens: 'required',
       HttpEndpoint: 'enabled',
