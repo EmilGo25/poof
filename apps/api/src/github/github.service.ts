@@ -261,6 +261,64 @@ export class GitHubService {
       throw e;
     }
   }
+  // ---- Publish (D37) ----
+
+  private async repoToken(fullName: string): Promise<string> {
+    return this.installationToken(await this.repoInstallationId(fullName));
+  }
+
+  /** Whether the Poof app is installed on the repo (Publish's first stage). */
+  async isInstalled(fullName: string): Promise<boolean> {
+    try {
+      await this.repoInstallationId(fullName);
+      return true;
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) return false;
+      throw e;
+    }
+  }
+
+  /** Where the owner installs the app on more repositories. */
+  async installUrl(): Promise<string> {
+    const app = await this.store.require();
+    return `${app.html_url}/installations/new`;
+  }
+
+  /** Raw text of a file at a ref (branch or commit), or null when it doesn't exist. */
+  async readFileAt(fullName: string, path: string, ref: string): Promise<string | null> {
+    try {
+      return await this.request<string>(`/repos/${fullName}/contents/${path}?ref=${encodeURIComponent(ref)}`, {
+        token: await this.repoToken(fullName),
+        headers: { Accept: 'application/vnd.github.raw+json' },
+      });
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) return null;
+      throw e;
+    }
+  }
+
+  /** The commit a branch points to. */
+  async branchSha(fullName: string, branch: string): Promise<string> {
+    const r = await this.request<{ object: { sha: string } }>(`/repos/${fullName}/git/ref/heads/${encodeURIComponent(branch)}`, {
+      token: await this.repoToken(fullName),
+    });
+    return r.object.sha;
+  }
+
+  /** The repo at a commit, as GitHub's zip (one top-level folder). Poof uploads it for the image build. */
+  async zipball(fullName: string, sha: string): Promise<Uint8Array> {
+    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit sha: ${sha}`);
+    const res = await fetch(`${API}/repos/${fullName}/zipball/${sha}`, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'poof',
+        'X-GitHub-Api-Version': '2022-11-28',
+        Authorization: `Bearer ${await this.repoToken(fullName)}`,
+      },
+    });
+    if (!res.ok) throw new GitHubError(`GitHub zipball ${fullName}@${sha} → ${res.status}`, res.status);
+    return new Uint8Array(await res.arrayBuffer());
+  }
 }
 
 /** Pure: fold check runs and the legacy combined status into one state. */

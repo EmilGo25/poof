@@ -321,6 +321,14 @@ deploy:
 * Later merges: `building → [migrating_qa] → releasing_qa → testing_qa → awaiting_promotion → [backing_up_prod → migrating_prod] → releasing_prod → verifying_prod`. `testing_qa` runs the project's `factory.e2e` command against the QA address (the smoke crawl until bootstrap adds tests, §4.4). Promotion is an owner approval; auto-promote on green QA can be a per-project setting later (D30). A merge that changes the `deploy:` spec goes back through `previewing → awaiting_approval` before `applying`.
 * Rollback re-releases the previous image tag to prod. QA can be reset to prod's release. A database migration that breaks rollback remains a known limitation, as with LocalTarget.
 * `AwsTarget` implements the `DeployTarget` interface (§4.3) for all of this.
+* **As built in v1 (`apps/api/src/publish`).** The stage graph is data (`graph.ts`): the engine follows it and the Publish page draws from it. Each stage is a `run_stages` row with the ids of its AWS work (CodeBuild build, SSM command), so a restarted API resumes running stages instead of failing them. Differences from the list above:
+  * **Apply comes before Build**, because the project stack creates the image repository.
+  * **Secrets** is its own gate between Build and Release QA: it waits until the owner has set every secret the spec names. Values go straight to Secrets Manager, write-only.
+  * Migrations and the pre-migration prod backup run inside the release step on the projects host (`release.sh`), and their output shows in that stage, rather than as separate stages.
+  * **Test QA** checks the health path and the home page through CloudFront until `factory.e2e` exists.
+  * A release run starts with **Spec check**: an unchanged `deploy:` spec skips Preview, Approval and Apply.
+  * Rollback is a two-stage run (release and check) for one environment.
+  * `AwsTarget`'s role is played by `ProjectsCloud` (`cloud.ts`), the one place that calls AWS.
 
 **Publish UI.** A dedicated page per project, `/projects/<name>/publish`, shows the whole path from repo to live address. It reads the same run events the factory already streams over SSE (`packages/events`), so it updates live.
 

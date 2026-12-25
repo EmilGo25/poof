@@ -1,0 +1,138 @@
+/**
+ * The Publish stage graph (D37 §4.6), declared as data. The orchestrator follows it, the
+ * Publish page draws its pipeline from it, and a test checks the engine never leaves it.
+ *
+ * The outer flow is fixed; only `proposal` runs an agent (the factory, Claude Agent SDK).
+ * Stages run in order. A stage can mark later ones skipped (e.g. an unchanged spec skips
+ * preview, approval and apply), and gates wait for the owner.
+ */
+
+export type RunKind = 'publish' | 'release' | 'rollback';
+export type StageStatus =
+  'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'skipped';
+export type StageKey =
+  | 'repo_access'
+  | 'proposal'
+  | 'spec_check'
+  | 'preview'
+  | 'approval'
+  | 'merge'
+  | 'apply'
+  | 'build'
+  | 'secrets'
+  | 'release_qa'
+  | 'test_qa'
+  | 'promote'
+  | 'release_prod'
+  | 'verify_prod';
+
+export interface StageDef {
+  key: StageKey;
+  label: string;
+  /** agent: an agentic loop; gate: waits for the owner; job: deterministic work in AWS or GitHub. */
+  kind: 'agent' | 'gate' | 'job' | 'check';
+  /** Stages this one may mark skipped when it passes. */
+  mayskip?: StageKey[];
+}
+
+export const STAGES: Record<StageKey, StageDef> = {
+  repo_access: { key: 'repo_access', label: 'Repo access', kind: 'check' },
+  proposal: {
+    key: 'proposal',
+    label: 'Proposal PR',
+    kind: 'agent',
+    mayskip: ['merge'],
+  },
+  spec_check: {
+    key: 'spec_check',
+    label: 'Spec check',
+    kind: 'check',
+    mayskip: ['preview', 'approval', 'apply'],
+  },
+  preview: { key: 'preview', label: 'Preview (cdk diff)', kind: 'job' },
+  approval: { key: 'approval', label: 'Approval', kind: 'gate' },
+  merge: { key: 'merge', label: 'Merge', kind: 'job' },
+  apply: { key: 'apply', label: 'Apply', kind: 'job' },
+  build: { key: 'build', label: 'Build', kind: 'job' },
+  secrets: { key: 'secrets', label: 'Secrets', kind: 'gate' },
+  release_qa: { key: 'release_qa', label: 'Release QA', kind: 'job' },
+  test_qa: { key: 'test_qa', label: 'Test QA', kind: 'check' },
+  promote: { key: 'promote', label: 'Promote', kind: 'gate' },
+  release_prod: { key: 'release_prod', label: 'Release prod', kind: 'job' },
+  verify_prod: { key: 'verify_prod', label: 'Verify prod', kind: 'check' },
+};
+
+const RELEASE_TAIL: StageKey[] = [
+  'build',
+  'secrets',
+  'release_qa',
+  'test_qa',
+  'promote',
+  'release_prod',
+  'verify_prod',
+];
+
+/** The stages of a run, in order. Apply comes before build: it creates the image repository. */
+export function stagesFor(kind: RunKind, env?: 'qa' | 'prod'): StageKey[] {
+  switch (kind) {
+    case 'publish':
+      return [
+        'repo_access',
+        'proposal',
+        'preview',
+        'approval',
+        'merge',
+        'apply',
+        ...RELEASE_TAIL,
+      ];
+    case 'release':
+      return ['spec_check', 'preview', 'approval', 'apply', ...RELEASE_TAIL];
+    case 'rollback':
+      return env === 'qa'
+        ? ['release_qa', 'test_qa']
+        : ['release_prod', 'verify_prod'];
+  }
+}
+
+/** Pure: the stage to work on next, or null when the run is finished or stuck. */
+export function currentStage<
+  T extends { key: string; status: string; position: number },
+>(stages: T[]): T | null {
+  const sorted = [...stages].sort((a, b) => a.position - b.position);
+  const next = sorted.find(
+    (s) => s.status !== 'passed' && s.status !== 'skipped',
+  );
+  return next ?? null;
+}
+
+/** Pure: the run's state, derived from its stages. */
+export function runState(
+  stages: Array<{ key: string; status: string; position: number }>,
+):
+  | 'running'
+  | 'awaiting_approval'
+  | 'awaiting_promotion'
+  | 'waiting'
+  | 'live'
+  | 'failed'
+  | 'rejected' {
+  const cur = currentStage(stages);
+  if (!cur) return 'live';
+  if (cur.status === 'failed')
+    return cur.key === 'approval' || cur.key === 'promote'
+      ? 'rejected'
+      : 'failed';
+  if (cur.status === 'waiting') {
+    if (cur.key === 'approval') return 'awaiting_approval';
+    if (cur.key === 'promote') return 'awaiting_promotion';
+    return 'waiting';
+  }
+  return 'running';
+}
+
+export const ACTIVE_PUBLISH_STATES = [
+  'running',
+  'awaiting_approval',
+  'awaiting_promotion',
+  'waiting',
+] as const;

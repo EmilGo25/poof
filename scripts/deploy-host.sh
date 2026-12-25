@@ -70,6 +70,7 @@ for app in api shell; do
   IMAGE="$REGISTRY/poof-$app-$STAGE:$RELEASE"
   echo "› building $app ($RELEASE)"
   docker buildx build --platform linux/arm64 -f "$ROOT/apps/$app/Dockerfile" -t "$IMAGE" --push "$ROOT" --quiet \
+    --build-arg POOF_COMMIT="$(git -C "$ROOT" rev-parse HEAD)" \
     ${BUILDX_CACHE:+--cache-from "type=gha,scope=$app" --cache-to "type=gha,mode=max,scope=$app"} >/dev/null
 done
 aws ssm put-parameter --name "$PARAMS/release" --type String --overwrite --value "$RELEASE" >/dev/null

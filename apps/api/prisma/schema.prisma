@@ -40,6 +40,16 @@ model Project {
   updatedAt      DateTime      @updatedAt
   environments   Environment[]
   runs           Run[]
+  /// Publish (D37): unpublished | publishing | published
+  publishState   String        @default("unpublished")
+  /// The approved `deploy:` spec that the project's AWS stack was last applied from.
+  deploySpec     Json?
+  qaUrl          String?
+  prodUrl        String?
+  /// Commit live on prod; a newer commit on the default branch starts a release run.
+  releasedSha    String?
+  releases       Release[]
+  secrets        ProjectSecret[]
 
   // Agent policy (per project). Lives in Poof's DB, not poof.yaml, so the agent can't raise its own limits.
   /// null = use the default connection
@@ -75,6 +85,8 @@ model Run {
   id          String     @id @default(uuid())
   projectId   String
   project     Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// change (factory run) | publish | release | rollback (D37: their steps are RunStage rows)
+  kind        String     @default("change")
   /// shell | chat | widget
   origin      String     @default("shell")
   prompt      String
@@ -98,6 +110,9 @@ model Run {
   updatedAt   DateTime   @updatedAt
   events      RunEvent[]
   approvals   Approval[]
+  stages      RunStage[]
+  /// Values passed between publish stages (commit, image tag, spec, …). Never secrets.
+  data        Json?
 
   @@index([projectId, createdAt])
   @@index([state])
@@ -158,4 +173,57 @@ model AgentConnection {
   runs           Run[]
 
   @@map("agent_connections")
+}
+
+/// One step of a publish, release or rollback run (D37 §4.6). The stage graph is declared in
+/// src/publish/graph.ts; these rows record where a run is, so it resumes after a restart.
+model RunStage {
+  id        String    @id @default(uuid())
+  runId     String
+  run       Run       @relation(fields: [runId], references: [id], onDelete: Cascade)
+  key       String
+  position  Int
+  /// pending | running | waiting | passed | failed | skipped
+  status    String    @default("pending")
+  detail    String?
+  /// Long output shown on the Publish page (cdk diff, build log tail, release output).
+  output    String?
+  /// Ids of work running in AWS (build id, command id), so a restarted API picks it up.
+  external  Json?
+  startedAt DateTime?
+  endedAt   DateTime?
+
+  @@unique([runId, key])
+  @@index([runId, position])
+  @@map("run_stages")
+}
+
+/// An image released to a hosted environment (D37).
+model Release {
+  id        String   @id @default(uuid())
+  projectId String
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// qa | prod
+  env       String
+  imageTag  String
+  sha       String
+  runId     String?
+  /// live | superseded | failed
+  status    String
+  createdAt DateTime @default(now())
+
+  @@index([projectId, env, createdAt])
+  @@map("releases")
+}
+
+/// A secret a project's deploy spec asks for. The value lives only in Secrets Manager;
+/// this row records whether the owner has set it.
+model ProjectSecret {
+  projectId String
+  project   Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  name      String
+  setAt     DateTime?
+
+  @@id([projectId, name])
+  @@map("project_secrets")
 }

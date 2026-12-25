@@ -1,0 +1,1118 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnApplicationBootstrap,
+  OnModuleDestroy,
+} from '@nestjs/common';
+import { createSseParser, type WorkerInvocation } from '@poof/events';
+import {
+  parseManifest,
+  secretNames,
+  type DeploySpec,
+  type PoofManifest,
+} from '@poof/manifest';
+import { randomBytes } from 'node:crypto';
+import { ConnectionsService } from '../agents/connections.service.js';
+import { CONFIG, type PoofConfig } from '../config/config.js';
+import type { Prisma } from '../generated/prisma/client.js';
+import { GitHubService } from '../github/github.service.js';
+import { PrismaService } from '../prisma/prisma.service.js';
+import { RunsService } from '../runs/runs.service.js';
+import { WORKER_CLIENT, type WorkerClient } from '../runs/worker.client.js';
+import { PROJECTS_CLOUD, type ProjectsCloud } from './cloud.js';
+import {
+  ACTIVE_PUBLISH_STATES,
+  currentStage,
+  runState,
+  STAGES,
+  stagesFor,
+  type RunKind,
+  type StageKey,
+} from './graph.js';
+import { PROPOSAL_PROMPT } from './proposal.js';
+
+type Json = Record<string, unknown>;
+type StepResult =
+  | {
+      status: 'passed' | 'skipped';
+      detail?: string;
+      output?: string;
+      data?: Json;
+      skip?: StageKey[];
+    }
+  | {
+      status: 'running' | 'waiting';
+      detail?: string;
+      external?: Json;
+      data?: Json;
+    }
+  | { status: 'failed'; detail: string; output?: string };
+
+/** Ids and results a stage keeps between ticks (RunStage.external). */
+interface StageExt {
+  buildId?: string;
+  commandId?: string;
+  started?: boolean;
+  outcome?: 'pr_opened' | 'no_changes' | 'failed';
+  prNumber?: number;
+  summary?: string;
+  attempts?: number;
+}
+
+interface RunData {
+  sha?: string;
+  specRef?: string;
+  spec?: DeploySpec;
+  specKey?: string;
+  tag?: string;
+  mergedSha?: string;
+}
+
+const PUBLISHABLE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const OUTPUT_LIMIT = 20_000;
+const tail = (s: string, n = OUTPUT_LIMIT) =>
+  s.length > n ? `…\n${s.slice(-n)}` : s;
+const lastLine = (s: string) =>
+  s.trim().split('\n').filter(Boolean).pop() ?? '';
+/** Stable JSON for comparing specs regardless of key order. */
+const stable = (v: unknown): string =>
+  JSON.stringify(v, (_k, x) =>
+    x && typeof x === 'object' && !Array.isArray(x)
+      ? Object.fromEntries(
+          Object.entries(x).sort(([a], [b]) => a.localeCompare(b)),
+        )
+      : x,
+  );
+
+/**
+ * The Publish orchestrator (D37 §4.6). Runs follow the stage graph in ./graph.ts; every step is
+ * a RunStage row, and work running in AWS is recorded by id, so a restarted API resumes where it
+ * was. A tick advances active runs: each stage handler either starts its work or checks on it.
+ * Waits for the owner (approval, secrets, promote) are just stages in `waiting`.
+ */
+@Injectable()
+export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
+  private readonly log = new Logger(PublishService.name);
+  private readonly busy = new Set<string>();
+  private readonly agents = new Map<string, Promise<void>>();
+  private timers: NodeJS.Timeout[] = [];
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly github: GitHubService,
+    private readonly connections: ConnectionsService,
+    private readonly runs: RunsService,
+    @Inject(WORKER_CLIENT) private readonly worker: WorkerClient,
+    @Inject(PROJECTS_CLOUD) private readonly cloud: ProjectsCloud,
+    @Inject(CONFIG) private readonly config: PoofConfig,
+  ) {}
+
+  onApplicationBootstrap(): void {
+    if (!this.config.publishEnabled) return;
+    const tick = Number(process.env.POOF_PUBLISH_TICK_MS ?? 5000);
+    this.timers.push(setInterval(() => void this.tick(), tick));
+    this.timers.push(
+      setInterval(
+        () => void this.watchMerges(),
+        Number(process.env.POOF_PUBLISH_WATCH_MS ?? 60_000),
+      ),
+    );
+  }
+
+  onModuleDestroy(): void {
+    this.timers.forEach(clearInterval);
+  }
+
+  // ---------- queries ----------
+
+  async overview(slug: string) {
+    const project = await this.project(slug);
+    const [secrets, releases, runs] = await Promise.all([
+      this.prisma.projectSecret.findMany({
+        where: { projectId: project.id },
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.release.findMany({
+        where: { projectId: project.id },
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      }),
+      this.prisma.run.findMany({
+        where: {
+          projectId: project.id,
+          kind: { in: ['publish', 'release', 'rollback'] },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+        include: { stages: { orderBy: { position: 'asc' } }, approvals: true },
+      }),
+    ]);
+    return {
+      enabled: this.config.publishEnabled,
+      project: {
+        slug: project.slug,
+        name: project.name,
+        repoPath: project.repoPath,
+        publishState: project.publishState,
+        qaUrl: project.qaUrl,
+        prodUrl: project.prodUrl,
+        releasedSha: project.releasedSha,
+        deploySpec: project.deploySpec,
+      },
+      secrets: secrets.map((s) => ({
+        name: s.name,
+        set: !!s.setAt,
+        setAt: s.setAt,
+      })),
+      releases,
+      runs: runs.map((r) => ({
+        id: r.id,
+        kind: r.kind,
+        state: r.state,
+        prompt: r.prompt,
+        prUrl: r.prUrl,
+        error: r.error,
+        createdAt: r.createdAt,
+        stages: r.stages.map((s) => ({
+          ...s,
+          label: STAGES[s.key as StageKey]?.label ?? s.key,
+          type: STAGES[s.key as StageKey]?.kind,
+        })),
+      })),
+    };
+  }
+
+  // ---------- commands ----------
+
+  async start(slug: string) {
+    this.requireEnabled();
+    const project = await this.project(slug);
+    if (!PUBLISHABLE.test(project.slug))
+      throw new BadRequestException(
+        `"${project.slug}" can't be used as an AWS name; rename the project`,
+      );
+    await this.requireIdle(project.id);
+    const run = await this.createRun(
+      project.id,
+      'publish',
+      `Publish ${project.name}`,
+      {},
+    );
+    await this.prisma.project.update({
+      where: { id: project.id },
+      data: { publishState: 'publishing' },
+    });
+    void this.advance(run.id);
+    return run;
+  }
+
+  async rollback(slug: string, env: 'qa' | 'prod', releaseId: string) {
+    this.requireEnabled();
+    if (env !== 'qa' && env !== 'prod')
+      throw new BadRequestException('env must be qa or prod');
+    const project = await this.project(slug);
+    await this.requireIdle(project.id);
+    const target = await this.prisma.release.findFirst({
+      where: { id: releaseId, projectId: project.id },
+    });
+    if (!target || target.status === 'failed')
+      throw new NotFoundException('No such successful release');
+    const run = await this.createRun(
+      project.id,
+      'rollback',
+      `Roll back ${env} to ${target.imageTag}`,
+      { tag: target.imageTag, sha: target.sha },
+      env,
+    );
+    void this.advance(run.id);
+    return run;
+  }
+
+  /** Approves whichever gate the run waits at: the publish approval or the promotion. */
+  async approve(runId: string) {
+    const gate = await this.waitingGate(runId);
+    await this.prisma.approval.updateMany({
+      where: { runId, gate, status: 'pending' },
+      data: { status: 'approved', decidedAt: new Date() },
+    });
+    await this.advance(runId);
+    return this.runSummary(runId);
+  }
+
+  async reject(runId: string) {
+    const gate = await this.waitingGate(runId);
+    await this.prisma.approval.updateMany({
+      where: { runId, gate, status: 'pending' },
+      data: { status: 'rejected', decidedAt: new Date() },
+    });
+    const run = await this.prisma.run.findUniqueOrThrow({
+      where: { id: runId },
+      include: { project: true },
+    });
+    if (gate === 'publish' && run.prNumber) {
+      await this.github
+        .closePull(run.project.repoPath, run.prNumber)
+        .catch(() => undefined);
+      await this.github
+        .deleteBranch(run.project.repoPath, run.branch)
+        .catch(() => undefined);
+    }
+    await this.advance(runId);
+    return this.runSummary(runId);
+  }
+
+  /** Re-runs the failed stage from scratch. */
+  async retry(runId: string) {
+    const stages = await this.prisma.runStage.findMany({ where: { runId } });
+    const cur = currentStage(stages);
+    if (!cur || cur.status !== 'failed')
+      throw new ConflictException('Only a failed run can be retried');
+    if (cur.key === 'approval' || cur.key === 'promote')
+      throw new ConflictException('A rejected run is final; start a new one');
+    await this.prisma.runStage.update({
+      where: { id: cur.id },
+      data: {
+        status: 'pending',
+        detail: null,
+        output: null,
+        external: {},
+        endedAt: null,
+      },
+    });
+    await this.advance(runId);
+    return this.runSummary(runId);
+  }
+
+  /** Sets a project secret. The value goes to Secrets Manager only; it is never stored or returned. */
+  async setSecret(slug: string, name: string, value: string) {
+    this.requireEnabled();
+    const project = await this.project(slug);
+    const row = await this.prisma.projectSecret.findUnique({
+      where: { projectId_name: { projectId: project.id, name } },
+    });
+    if (!row)
+      throw new NotFoundException(
+        `${name} isn't a secret of ${project.slug}'s deploy spec (or the stack isn't applied yet)`,
+      );
+    if (!value || value.length > 8192 || /[\r\n]/.test(value))
+      throw new BadRequestException(
+        'The value must be one line, 1–8192 characters',
+      );
+    await this.cloud.putSecret(project.slug, name, value);
+    await this.prisma.projectSecret.update({
+      where: { projectId_name: { projectId: project.id, name } },
+      data: { setAt: new Date() },
+    });
+    const active = await this.activeRun(project.id);
+    if (active) void this.advance(active.id);
+    return { name, set: true };
+  }
+
+  // ---------- engine ----------
+
+  /** Advances every active run one step (or several, when stages pass immediately). */
+  async tick(): Promise<void> {
+    const active = await this.prisma.run.findMany({
+      where: {
+        kind: { in: ['publish', 'release', 'rollback'] },
+        state: { in: [...ACTIVE_PUBLISH_STATES] },
+      },
+      select: { id: true },
+    });
+    await Promise.all(active.map((r) => this.advance(r.id)));
+  }
+
+  async advance(runId: string): Promise<void> {
+    if (this.busy.has(runId)) return;
+    this.busy.add(runId);
+    try {
+      for (let guard = 0; guard < 30; guard++) {
+        const run = await this.prisma.run.findUniqueOrThrow({
+          where: { id: runId },
+          include: { project: true, stages: { orderBy: { position: 'asc' } } },
+        });
+        const stage = currentStage(run.stages);
+        if (!stage || stage.status === 'failed') {
+          await this.finish(run.id);
+          return;
+        }
+        let result: StepResult;
+        try {
+          result = await this.handle(stage.key as StageKey, run, stage);
+        } catch (e) {
+          result = { status: 'failed', detail: (e as Error).message };
+        }
+        await this.persist(run, stage, result);
+        if (result.status !== 'passed' && result.status !== 'skipped') {
+          await this.finish(run.id);
+          return;
+        }
+      }
+    } catch (e) {
+      this.log.error(`advancing run ${runId}: ${(e as Error).message}`);
+    } finally {
+      this.busy.delete(runId);
+    }
+  }
+
+  private async persist(
+    run: RunWithStages,
+    stage: StageRow,
+    r: StepResult,
+  ): Promise<void> {
+    const terminal =
+      r.status === 'passed' || r.status === 'skipped' || r.status === 'failed';
+    const external =
+      'external' in r && r.external
+        ? { ...(stage.external as Json | null), ...r.external }
+        : undefined;
+    await this.prisma.runStage.update({
+      where: { id: stage.id },
+      data: {
+        status: r.status,
+        detail: r.detail ?? stage.detail,
+        output:
+          'output' in r && r.output !== undefined ? r.output : stage.output,
+        ...(external ? { external: external as Prisma.InputJsonValue } : {}),
+        startedAt: stage.startedAt ?? new Date(),
+        endedAt: terminal ? new Date() : null,
+      },
+    });
+    if ('data' in r && r.data) {
+      await this.prisma.run.update({
+        where: { id: run.id },
+        data: {
+          data: {
+            ...(run.data as Json | null),
+            ...r.data,
+          } as Prisma.InputJsonValue,
+        },
+      });
+    }
+    if ('skip' in r && r.skip?.length) {
+      const allowed = STAGES[stage.key as StageKey].mayskip ?? [];
+      const bad = r.skip.filter((k) => !allowed.includes(k));
+      if (bad.length)
+        throw new Error(`stage ${stage.key} may not skip ${bad.join(', ')}`);
+      await this.prisma.runStage.updateMany({
+        where: { runId: run.id, key: { in: r.skip }, status: 'pending' },
+        data: { status: 'skipped', endedAt: new Date() },
+      });
+    }
+    if (r.status !== stage.status || (r.detail && r.detail !== stage.detail)) {
+      await this.runs.emit(run.id, {
+        type: 'status',
+        step: stage.key,
+        detail: `${r.status}${r.detail ? `: ${r.detail}` : ''}`,
+      });
+    }
+  }
+
+  /** Recomputes the run's state from its stages, and the project's publish state when it ends. */
+  private async finish(runId: string): Promise<void> {
+    const run = await this.prisma.run.findUniqueOrThrow({
+      where: { id: runId },
+      include: { project: true, stages: true },
+    });
+    const state = runState(run.stages);
+    const failed = run.stages.find((s) => s.status === 'failed');
+    if (state !== run.state) {
+      await this.prisma.run.update({
+        where: { id: runId },
+        data: { state, error: failed?.detail ?? null },
+      });
+    }
+    const done = !(ACTIVE_PUBLISH_STATES as readonly string[]).includes(state);
+    if (
+      done &&
+      run.kind === 'publish' &&
+      run.project.publishState === 'publishing'
+    ) {
+      await this.prisma.project.update({
+        where: { id: run.projectId },
+        data: {
+          publishState:
+            state === 'live' || run.project.releasedSha
+              ? 'published'
+              : 'unpublished',
+        },
+      });
+    }
+  }
+
+  private handle(
+    key: StageKey,
+    run: RunWithStages,
+    stage: StageRow,
+  ): Promise<StepResult> {
+    const ctx = {
+      run,
+      stage,
+      data: (run.data as RunData) ?? {},
+      ext: (stage.external as StageExt | null) ?? {},
+    };
+    switch (key) {
+      case 'repo_access':
+        return this.repoAccess(ctx);
+      case 'proposal':
+        return this.proposal(ctx);
+      case 'spec_check':
+        return this.specCheck(ctx);
+      case 'preview':
+        return this.preview(ctx);
+      case 'approval':
+        return this.gate(ctx, 'publish');
+      case 'merge':
+        return this.merge(ctx);
+      case 'apply':
+        return this.apply(ctx);
+      case 'build':
+        return this.build(ctx);
+      case 'secrets':
+        return this.secrets(ctx);
+      case 'release_qa':
+        return this.release(ctx, 'qa');
+      case 'test_qa':
+        return this.check(ctx, 'qa');
+      case 'promote':
+        return this.gate(ctx, 'promote');
+      case 'release_prod':
+        return this.release(ctx, 'prod');
+      case 'verify_prod':
+        return this.check(ctx, 'prod');
+    }
+  }
+
+  // ---------- stages ----------
+
+  private async repoAccess({ run }: Ctx): Promise<StepResult> {
+    if (await this.github.isInstalled(run.project.repoPath))
+      return { status: 'passed', detail: 'the Poof app can access the repo' };
+    return {
+      status: 'waiting',
+      detail: `Install the Poof GitHub App on ${run.project.repoPath}: ${await this.github.installUrl()}`,
+    };
+  }
+
+  /** The agentic stage: the factory agent makes the repo deployable and opens a PR. */
+  private async proposal({ run, ext }: Ctx): Promise<StepResult> {
+    if (ext.outcome === 'pr_opened') {
+      return {
+        status: 'passed',
+        detail: `PR #${ext.prNumber} opened`,
+        data: { specRef: run.branch },
+      };
+    }
+    if (ext.outcome === 'no_changes') {
+      // Already deployable: use poof.yaml on the default branch; there's no PR to merge.
+      const sha = await this.github.branchSha(
+        run.project.repoPath,
+        run.project.defaultBranch,
+      );
+      return {
+        status: 'passed',
+        detail: 'no changes needed',
+        data: { specRef: sha, sha },
+        skip: ['merge'],
+      };
+    }
+    if (ext.outcome === 'failed')
+      return { status: 'failed', detail: ext.summary ?? 'the agent failed' };
+    if (!this.agents.has(run.id)) {
+      // Not running in this process (first call, or the API restarted): start the agent.
+      const p = this.runAgent(run).finally(() => {
+        this.agents.delete(run.id);
+        void this.advance(run.id);
+      });
+      this.agents.set(run.id, p);
+    }
+    return {
+      status: 'running',
+      detail: 'the factory agent is making the repo deployable',
+      external: { started: true },
+    };
+  }
+
+  private async runAgent(run: RunWithStages): Promise<void> {
+    const setOutcome = (o: Json) =>
+      this.prisma.runStage.update({
+        where: { runId_key: { runId: run.id, key: 'proposal' } },
+        data: { external: o as Prisma.InputJsonValue },
+      });
+    try {
+      const { connectionId, spec } = await this.connections.resolveForProject(
+        run.projectId,
+      );
+      await this.prisma.run.update({
+        where: { id: run.id },
+        data: { agentConnectionId: connectionId },
+      });
+      const manifest = run.project.manifest as PoofManifest | null;
+      const inv: WorkerInvocation = {
+        runId: run.id,
+        phase: 'implement',
+        agent: spec,
+        prompt: PROPOSAL_PROMPT,
+        repo: {
+          fullName: run.project.repoPath,
+          baseBranch: run.project.defaultBranch,
+          token: await this.github.repoScopedToken(run.project.repoPath),
+        },
+        branch: run.branch,
+        verify: manifest?.factory?.verify,
+        author: await this.github.botAuthor(),
+      };
+      const parse = createSseParser();
+      for await (const chunk of this.worker.invoke(inv)) {
+        for (const e of parse(chunk)) {
+          await this.runs.record(run.id, e);
+          if (e.type !== 'phase_result') continue;
+          if (e.outcome === 'pr_opened' && e.pr) {
+            await this.prisma.run.update({
+              where: { id: run.id },
+              data: {
+                prNumber: e.pr.number,
+                prUrl: e.pr.url,
+                commitSha: e.commitSha ?? null,
+                summary: e.summary,
+                costUsd: e.costUsd ?? null,
+              },
+            });
+            await setOutcome({ outcome: 'pr_opened', prNumber: e.pr.number });
+          } else {
+            await setOutcome({
+              outcome: e.outcome === 'no_changes' ? 'no_changes' : 'failed',
+              summary: e.summary,
+            });
+          }
+          return;
+        }
+      }
+      await setOutcome({
+        outcome: 'failed',
+        summary: 'the worker stream ended without a result',
+      });
+    } catch (e) {
+      await setOutcome({ outcome: 'failed', summary: (e as Error).message });
+    }
+  }
+
+  /** Release runs: an unchanged deploy spec skips preview, approval and apply. */
+  private async specCheck({ run, data }: Ctx): Promise<StepResult> {
+    const spec = await this.specAt(run, data.sha!);
+    if ('error' in spec) return { status: 'failed', detail: spec.error };
+    if (
+      run.project.deploySpec &&
+      stable(spec.deploy) === stable(run.project.deploySpec)
+    ) {
+      return {
+        status: 'passed',
+        detail: 'deploy spec unchanged',
+        data: { spec: spec.deploy },
+        skip: ['preview', 'approval', 'apply'],
+      };
+    }
+    return {
+      status: 'passed',
+      detail: 'deploy spec changed: review the diff',
+      data: { spec: spec.deploy },
+    };
+  }
+
+  private async preview({ run, data, ext }: Ctx): Promise<StepResult> {
+    if (!ext.buildId) {
+      let spec = data.spec;
+      if (!spec) {
+        const r = await this.specAt(run, data.specRef!);
+        if ('error' in r) return { status: 'failed', detail: r.error };
+        spec = r.deploy;
+      }
+      const specKey = await this.uploadSpec(run, spec);
+      const buildId = await this.cloud.startApply(
+        'diff',
+        specKey,
+        this.poofCommit(),
+      );
+      return {
+        status: 'running',
+        detail: 'computing the cdk diff',
+        external: { buildId },
+        data: { spec, specKey },
+      };
+    }
+    const status = await this.cloud.job(ext.buildId!);
+    if (status === 'running') return { status: 'running' };
+    const log = await this.cloud.jobLog(ext.buildId!);
+    if (status === 'failed')
+      return { status: 'failed', detail: 'cdk diff failed', output: tail(log) };
+    return {
+      status: 'passed',
+      detail: 'cdk diff ready',
+      output: extractDiff(log),
+    };
+  }
+
+  private async gate(
+    { run }: Ctx,
+    gate: 'publish' | 'promote',
+  ): Promise<StepResult> {
+    if (gate === 'publish' && run.kind === 'publish' && run.prNumber) {
+      const pr = await this.github.getPull(run.project.repoPath, run.prNumber);
+      if (pr.merged)
+        return {
+          status: 'passed',
+          detail: 'PR merged on GitHub',
+          data: { mergedSha: pr.merge_commit_sha, sha: pr.merge_commit_sha },
+        };
+      if (pr.state === 'closed')
+        return { status: 'failed', detail: 'PR closed on GitHub' };
+    }
+    const approval = await this.prisma.approval.findFirst({
+      where: { runId: run.id, gate },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!approval) {
+      await this.prisma.approval.create({ data: { runId: run.id, gate } });
+      return {
+        status: 'waiting',
+        detail:
+          gate === 'publish'
+            ? 'review the PR, the spec and the cdk diff'
+            : 'try QA, then promote to prod',
+      };
+    }
+    if (approval.status === 'approved')
+      return { status: 'passed', detail: 'approved' };
+    if (approval.status === 'rejected')
+      return { status: 'failed', detail: 'rejected' };
+    return { status: 'waiting' };
+  }
+
+  private async merge({ run, data }: Ctx): Promise<StepResult> {
+    if (data.mergedSha)
+      return {
+        status: 'passed',
+        detail: `merged ${data.mergedSha.slice(0, 7)}`,
+        data: { sha: data.mergedSha },
+      };
+    if (!run.prNumber) return { status: 'failed', detail: 'no PR to merge' };
+    const pr = await this.github.getPull(run.project.repoPath, run.prNumber);
+    const sha =
+      pr.merged && pr.merge_commit_sha
+        ? pr.merge_commit_sha
+        : await this.github.mergePull(
+            run.project.repoPath,
+            run.prNumber,
+            'Make the app deployable (Poof Publish)',
+          );
+    await this.github
+      .deleteBranch(run.project.repoPath, run.branch)
+      .catch(() => undefined);
+    await this.prisma.run.update({
+      where: { id: run.id },
+      data: { mergedSha: sha },
+    });
+    return {
+      status: 'passed',
+      detail: `merged ${sha.slice(0, 7)}`,
+      data: { sha, mergedSha: sha },
+    };
+  }
+
+  private async apply({ run, data, ext }: Ctx): Promise<StepResult> {
+    if (!ext.buildId) {
+      if (!data.specKey || !data.spec)
+        return { status: 'failed', detail: 'no previewed spec to apply' };
+      const buildId = await this.cloud.startApply(
+        'deploy',
+        data.specKey,
+        this.poofCommit(),
+      );
+      return {
+        status: 'running',
+        detail: 'creating the project stack',
+        external: { buildId },
+      };
+    }
+    const status = await this.cloud.job(ext.buildId!);
+    if (status === 'running') return { status: 'running' };
+    const log = await this.cloud.jobLog(ext.buildId!);
+    if (status === 'failed')
+      return {
+        status: 'failed',
+        detail: 'cdk deploy failed',
+        output: tail(log),
+      };
+    const out = await this.cloud.stackOutputs(run.project.slug);
+    await this.prisma.project.update({
+      where: { id: run.projectId },
+      data: {
+        qaUrl: out.QaSiteUrl ?? null,
+        prodUrl: out.ProdSiteUrl ?? null,
+        deploySpec: data.spec as unknown as Prisma.InputJsonValue,
+      },
+    });
+    for (const name of secretNames(data.spec!)) {
+      await this.prisma.projectSecret.upsert({
+        where: { projectId_name: { projectId: run.projectId, name } },
+        create: { projectId: run.projectId, name },
+        update: {},
+      });
+    }
+    return {
+      status: 'passed',
+      detail: 'project stack applied',
+      output: tail(log, 4000),
+    };
+  }
+
+  private async build({ run, data, ext }: Ctx): Promise<StepResult> {
+    const spec =
+      data.spec ?? (run.project.deploySpec as unknown as DeploySpec | null);
+    if (!spec) return { status: 'failed', detail: 'no deploy spec' };
+    if (!ext.buildId) {
+      if (!data.sha) return { status: 'failed', detail: 'no commit to build' };
+      const tag = `${data.sha.slice(0, 7)}-${randomBytes(4).toString('hex')}`;
+      const sourceKey = `sources/${run.project.slug}/${tag}.zip`;
+      await this.cloud.putObject(
+        sourceKey,
+        await this.github.zipball(run.project.repoPath, data.sha),
+      );
+      const svc = spec.services[0];
+      const buildId = await this.cloud.startBuild({
+        project: run.project.slug,
+        tag,
+        dockerfile: svc.dockerfile,
+        context: svc.context,
+        sourceKey,
+      });
+      return {
+        status: 'running',
+        detail: `building ${tag}`,
+        external: { buildId },
+        data: { tag, spec },
+      };
+    }
+    const status = await this.cloud.job(ext.buildId!);
+    if (status === 'running') return { status: 'running' };
+    const log = await this.cloud.jobLog(ext.buildId!);
+    if (status === 'failed')
+      return {
+        status: 'failed',
+        detail: 'image build failed',
+        output: tail(log),
+      };
+    return {
+      status: 'passed',
+      detail: `image ${data.tag}`,
+      output: tail(log, 4000),
+    };
+  }
+
+  private async secrets({ run, data }: Ctx): Promise<StepResult> {
+    const names = secretNames(
+      data.spec ?? (run.project.deploySpec as unknown as DeploySpec),
+    );
+    if (!names.length) return { status: 'passed', detail: 'none needed' };
+    const set = await this.prisma.projectSecret.findMany({
+      where: {
+        projectId: run.projectId,
+        name: { in: names },
+        setAt: { not: null },
+      },
+    });
+    const missing = names.filter((n) => !set.some((s) => s.name === n));
+    if (missing.length)
+      return {
+        status: 'waiting',
+        detail: `set ${missing.join(', ')} on the Publish page`,
+      };
+    return { status: 'passed', detail: `${names.length} set` };
+  }
+
+  private async release(
+    { run, data, ext }: Ctx,
+    env: 'qa' | 'prod',
+  ): Promise<StepResult> {
+    if (
+      !PUBLISHABLE.test(run.project.slug) ||
+      !data.tag ||
+      !/^[A-Za-z0-9._-]{1,128}$/.test(data.tag)
+    ) {
+      return { status: 'failed', detail: 'invalid project name or image tag' };
+    }
+    if (!ext.commandId) {
+      const commandId = await this.cloud.release(
+        run.project.slug,
+        env,
+        data.tag,
+      );
+      return {
+        status: 'running',
+        detail: `releasing ${data.tag} to ${env}`,
+        external: { commandId },
+      };
+    }
+    const r = await this.cloud.command(ext.commandId!);
+    if (r.status === 'running') return { status: 'running' };
+    const output = tail(`${r.stdout}\n${r.stderr}`.trim(), 8000);
+    if (r.status === 'failed') {
+      await this.prisma.release.create({
+        data: {
+          projectId: run.projectId,
+          env,
+          imageTag: data.tag,
+          sha: data.sha ?? '',
+          runId: run.id,
+          status: 'failed',
+        },
+      });
+      return {
+        status: 'failed',
+        detail: lastLine(r.stderr) || lastLine(r.stdout) || 'release failed',
+        output,
+      };
+    }
+    await this.cloud.recordRelease(run.project.slug, env, data.tag);
+    await this.prisma.release.updateMany({
+      where: { projectId: run.projectId, env, status: 'live' },
+      data: { status: 'superseded' },
+    });
+    await this.prisma.release.create({
+      data: {
+        projectId: run.projectId,
+        env,
+        imageTag: data.tag,
+        sha: data.sha ?? '',
+        runId: run.id,
+        status: 'live',
+      },
+    });
+    if (env === 'prod') {
+      await this.prisma.project.update({
+        where: { id: run.projectId },
+        data: { releasedSha: data.sha ?? null, publishState: 'published' },
+      });
+    }
+    return { status: 'passed', detail: `${data.tag} live on ${env}`, output };
+  }
+
+  /** Outside-in check through CloudFront: the health path and the home page answer. */
+  private async check(
+    { run, data, ext }: Ctx,
+    env: 'qa' | 'prod',
+  ): Promise<StepResult> {
+    const base = env === 'qa' ? run.project.qaUrl : run.project.prodUrl;
+    if (!base) return { status: 'failed', detail: `no ${env} address` };
+    const spec =
+      data.spec ?? (run.project.deploySpec as unknown as DeploySpec | null);
+    const health = spec?.services[0]?.health ?? '/';
+    const results = await Promise.all(
+      [health, '/'].map((p) => probe(`${base}${p}`)),
+    );
+    if (results.every((r) => r.ok))
+      return { status: 'passed', detail: `${health} and / answer on ${env}` };
+    const attempts = (ext.attempts ?? 0) + 1;
+    const why = results.find((r) => !r.ok)!.detail;
+    if (attempts >= 6)
+      return { status: 'failed', detail: `${env} didn't answer: ${why}` };
+    return {
+      status: 'running',
+      detail: `waiting for ${env} to answer (${attempts}/6): ${why}`,
+      external: { attempts },
+    };
+  }
+
+  // ---------- release runs on merge ----------
+
+  /** A new commit on a published project's default branch starts a release run (D37). */
+  async watchMerges(): Promise<void> {
+    const projects = await this.prisma.project.findMany({
+      where: { publishState: 'published' },
+    });
+    for (const p of projects) {
+      try {
+        if (await this.activeRun(p.id)) continue;
+        const head = await this.github.branchSha(p.repoPath, p.defaultBranch);
+        if (head === p.releasedSha) continue;
+        const last = await this.prisma.run.findFirst({
+          where: { projectId: p.id, kind: { in: ['publish', 'release'] } },
+          orderBy: { createdAt: 'desc' },
+        });
+        if ((last?.data as RunData | null)?.sha === head) continue; // already tried; the owner can retry it
+        const run = await this.createRun(
+          p.id,
+          'release',
+          `Release ${head.slice(0, 7)}`,
+          { sha: head },
+        );
+        void this.advance(run.id);
+      } catch (e) {
+        this.log.warn(`watching ${p.slug}: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  // ---------- helpers ----------
+
+  private async createRun(
+    projectId: string,
+    kind: RunKind,
+    prompt: string,
+    data: RunData,
+    env?: 'qa' | 'prod',
+  ) {
+    const run = await this.prisma.run.create({
+      data: {
+        projectId,
+        kind,
+        prompt,
+        origin: 'publish',
+        branch: 'n/a',
+        state: 'running',
+        data: data as unknown as Prisma.InputJsonValue,
+        stages: {
+          create: stagesFor(kind, env).map((key, position) => ({
+            key,
+            position,
+          })),
+        },
+      },
+    });
+    if (kind === 'publish') {
+      const branch = `poof/publish-${run.id.slice(0, 8)}`;
+      await this.prisma.run.update({ where: { id: run.id }, data: { branch } });
+      return { ...run, branch };
+    }
+    return run;
+  }
+
+  private async specAt(
+    run: RunWithStages,
+    ref: string,
+  ): Promise<{ deploy: DeploySpec } | { error: string }> {
+    const text = await this.github.readFileAt(
+      run.project.repoPath,
+      'poof.yaml',
+      ref,
+    );
+    if (text === null)
+      return { error: `poof.yaml not found at ${ref.slice(0, 12)}` };
+    const parsed = parseManifest(text);
+    if (!parsed.ok)
+      return { error: `poof.yaml is invalid: ${parsed.errors.join('; ')}` };
+    if (!parsed.manifest.deploy)
+      return { error: 'poof.yaml has no deploy: section' };
+    return { deploy: parsed.manifest.deploy };
+  }
+
+  /** The spec as the apply job reads it: the project's slug as its name (JSON is valid YAML). */
+  private async uploadSpec(
+    run: RunWithStages,
+    spec: DeploySpec,
+  ): Promise<string> {
+    const key = `specs/${run.project.slug}/${run.id}.yaml`;
+    await this.cloud.putObject(
+      key,
+      JSON.stringify({ name: run.project.slug, deploy: spec }),
+    );
+    return key;
+  }
+
+  private poofCommit(): string {
+    if (!this.config.poofCommit)
+      throw new Error(
+        "Poof's own commit is unknown (POOF_COMMIT), so the apply job can't check out the stack code",
+      );
+    return this.config.poofCommit;
+  }
+
+  private requireEnabled(): void {
+    if (!this.config.publishEnabled) {
+      throw new BadRequestException(
+        'Publish needs the projects platform (PoofProjects stack); it is off on this Poof',
+      );
+    }
+  }
+
+  private async project(slug: string) {
+    const p = await this.prisma.project.findUnique({ where: { slug } });
+    if (!p) throw new NotFoundException(`No project "${slug}"`);
+    return p;
+  }
+
+  private activeRun(projectId: string) {
+    return this.prisma.run.findFirst({
+      where: {
+        projectId,
+        kind: { in: ['publish', 'release', 'rollback'] },
+        state: { in: [...ACTIVE_PUBLISH_STATES] },
+      },
+    });
+  }
+
+  private async requireIdle(projectId: string): Promise<void> {
+    if (await this.activeRun(projectId))
+      throw new ConflictException(
+        'This project already has a publish, release or rollback in progress',
+      );
+  }
+
+  private async waitingGate(runId: string): Promise<'publish' | 'promote'> {
+    const stages = await this.prisma.runStage.findMany({ where: { runId } });
+    const cur = currentStage(stages);
+    if (cur?.status === 'waiting' && cur.key === 'approval') return 'publish';
+    if (cur?.status === 'waiting' && cur.key === 'promote') return 'promote';
+    throw new ConflictException('This run is not waiting for an approval');
+  }
+
+  private async runSummary(runId: string) {
+    return this.prisma.run.findUniqueOrThrow({
+      where: { id: runId },
+      include: { stages: { orderBy: { position: 'asc' } } },
+    });
+  }
+}
+
+type RunWithStages = Prisma.RunGetPayload<{
+  include: { project: true; stages: true };
+}>;
+type StageRow = RunWithStages['stages'][number];
+interface Ctx {
+  run: RunWithStages;
+  stage: StageRow;
+  data: RunData;
+  ext: StageExt;
+}
+
+/** The part of the apply job's log a person needs: from the stack header to the summary. */
+export function extractDiff(log: string): string {
+  const start = log.indexOf('Stack PoofProject-');
+  const end = log.indexOf('Number of stacks with differences');
+  if (start === -1) return tail(log, 8000);
+  const lineEnd =
+    end === -1 ? log.length : log.indexOf('\n', end) + 1 || log.length;
+  return log.slice(start, lineEnd).replace(/\d{12}/g, '<account>');
+}
+
+async function probe(url: string): Promise<{ ok: boolean; detail: string }> {
+  try {
+    const res = await fetch(url, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(10_000),
+    });
+    return {
+      ok: res.status < 400,
+      detail: `${res.status} from ${new URL(url).pathname}`,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      detail: `${new URL(url).pathname}: ${(e as Error).message}`,
+    };
+  }
+}

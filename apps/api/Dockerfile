@@ -26,6 +26,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-cert
 ENV HOST=0.0.0.0 PORT=4001
 WORKDIR /app
 COPY --from=build --chown=node:node /app /app
+# Publish's apply job checks out infra/projects at this commit (D37); last, so it doesn't bust the cache.
+ARG POOF_COMMIT=
+ENV POOF_COMMIT=$POOF_COMMIT
 USER node
 EXPOSE 4001
 # Apply pending migrations, then serve.
