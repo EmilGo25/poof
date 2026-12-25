@@ -351,7 +351,7 @@ SCRIPT`,
       logging: { cloudWatch: { logGroup: applyLogs } },
       buildSpec: codebuild.BuildSpec.fromObject({
         version: '0.2',
-        env: { variables: { DATABASE_URL: 'postgresql://unused@localhost/unused', npm_config_engine_strict: 'false' } },
+        env: { variables: { DATABASE_URL: 'postgresql://unused@localhost/unused', npm_config_engine_strict: 'false', FORCE_COLOR: '0' } },
         phases: {
           install: { 'runtime-versions': { nodejs: 22 } },
           build: {
@@ -366,7 +366,7 @@ SCRIPT`,
               'npm run build -w @poof/manifest',
               'aws s3 cp --quiet "s3://$ARTIFACTS_BUCKET/$SPEC_KEY" /tmp/poof.yaml',
               'cd infra/projects',
-              'CDK="npx cdk --no-color -c manifest=/tmp/poof.yaml -c stage=$STAGE"',
+              'CDK="npx cdk -c manifest=/tmp/poof.yaml -c stage=$STAGE"',
               'case "$ACTION" in diff) $CDK diff ;; deploy) $CDK deploy --role-arn "$CFN_ROLE_ARN" --require-approval never ;; destroy) $CDK destroy --role-arn "$CFN_ROLE_ARN" --force ;; esac',
             ],
           },
@@ -402,6 +402,17 @@ SCRIPT`,
       }),
     );
     originSecret.grantRead(apply);
+    // The CDK CLI uploads the stack template to the bootstrap's file-assets bucket and deploys
+    // from there (and diffs through a change set). Objects only; the stack itself is still created
+    // through poof-projects-cfn, never the bootstrap's admin execution role.
+    const bootstrapBucket = `arn:aws:s3:::cdk-hnb659fds-assets-${this.account}-${this.region}`;
+    apply.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'CdkTemplateUpload',
+        actions: ['s3:GetObject', 's3:PutObject', 's3:ListBucket', 's3:GetBucketLocation', 's3:GetEncryptionConfiguration'],
+        resources: [bootstrapBucket, `${bootstrapBucket}/*`],
+      }),
+    );
 
     // --- what Poof's API may do here (attached to Poof's host role by the core stack) ---
     this.controlPolicy = new iam.ManagedPolicy(this, 'ControlPolicy', {

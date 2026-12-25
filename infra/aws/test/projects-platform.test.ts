@@ -100,6 +100,14 @@ describe('applying project stacks', () => {
     });
   });
 
+  it('can upload templates to the bootstrap bucket, but not use the bootstrap roles', () => {
+    const s = roleStatements('ApplyRoleDefaultPolicy');
+    const upload = s.find((x: any) => x.Sid === 'CdkTemplateUpload');
+    expect(flat(upload.Resource)).toContain('cdk-hnb659fds-assets-111111111111-eu-north-1');
+    expect(flat(upload.Action)).not.toContain('s3:Delete');
+    expect(flat(s)).not.toMatch(/sts:AssumeRole|cdk-hnb659fds-(deploy|cfn-exec)-role/);
+  });
+
   it('checks out Poof at a full commit and validates its inputs', () => {
     const p = Object.values(t.findResources('AWS::CodeBuild::Project', { Properties: { Name: 'poof-projects-apply-dev' } }))[0] as any;
     const spec = p.Properties.Source.BuildSpec;
