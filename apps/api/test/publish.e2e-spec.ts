@@ -1,0 +1,477 @@
+import { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { Test } from '@nestjs/testing';
+import { event, toSse, type WorkerInvocation } from '@poof/events';
+import cookieParser from 'cookie-parser';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import request from 'supertest';
+import { App } from 'supertest/types.js';
+import { SECRET_STORE } from '../src/agents/secret-store.js';
+import { SESSION_COOKIE, SessionService } from '../src/auth/session.service.js';
+import { GitHubService } from '../src/github/github.service.js';
+import { applyHttpSecurity } from '../src/http-security.js';
+import { PrismaService } from '../src/prisma/prisma.service.js';
+import { PROJECTS_CLOUD, type ProjectsCloud } from '../src/publish/cloud.js';
+import { PublishService } from '../src/publish/publish.service.js';
+import { WORKER_CLIENT } from '../src/runs/worker.client.js';
+
+process.env.DATABASE_URL = 'postgresql://poof:poof@localhost:5433/poof_test';
+process.env.POOF_OWNER_GITHUB_LOGIN = 'owner';
+process.env.POOF_OWNER_GITHUB_ID = '1';
+process.env.POOF_PUBLISH_ENABLED = 'true';
+process.env.POOF_COMMIT = 'c'.repeat(40);
+process.env.POOF_PUBLISH_TICK_MS = '40';
+process.env.POOF_PUBLISH_WATCH_MS = '3600000';
+process.env.POOF_HOME = mkdtempSync(join(tmpdir(), 'poof-e2e-'));
+writeFileSync(
+  join(process.env.POOF_HOME, 'github-app.json'),
+  JSON.stringify({
+    id: 1,
+    slug: 'poof-owner',
+    client_id: 'x',
+    client_secret: 'x',
+    pem: 'x',
+    html_url: 'https://github.com/apps/poof-owner',
+  }),
+);
+
+const SHA1 = '1'.repeat(40);
+const SHA2 = '2'.repeat(40);
+const POOF_YAML = `name: shop
+deploy:
+  services:
+    - name: web
+      port: 3000
+      health: /api/health
+      secrets: [API_KEY]
+`;
+
+const invocations: WorkerInvocation[] = [];
+const fakeWorker = {
+  async *invoke(inv: WorkerInvocation) {
+    invocations.push(inv);
+    yield toSse(event({ type: 'status', step: 'implementing' }));
+    yield toSse(
+      event({
+        type: 'phase_result',
+        outcome: 'pr_opened',
+        summary: 'Make deployable',
+        pr: { number: 11, url: 'https://github.com/owner/shop/pull/11' },
+        commitSha: 'abc',
+      }),
+    );
+  },
+};
+
+let installed = false;
+let head = SHA1;
+const fakeGitHub = {
+  isInstalled: vi.fn(async () => installed),
+  installUrl: vi.fn(
+    async () => 'https://github.com/apps/poof-owner/installations/new',
+  ),
+  repoScopedToken: vi.fn(async () => 'ghs_scoped'),
+  botAuthor: vi.fn(async () => ({
+    name: 'poof-owner[bot]',
+    email: 'bot@example.invalid',
+  })),
+  getPull: vi.fn(async () => ({
+    state: 'open',
+    merged: false,
+    merge_commit_sha: null,
+    mergeable: true,
+    head: { sha: 'abc', ref: 'x' },
+  })),
+  mergePull: vi.fn(async () => SHA1),
+  deleteBranch: vi.fn(async () => undefined),
+  closePull: vi.fn(async () => undefined),
+  readFileAt: vi.fn(async () => POOF_YAML),
+  branchSha: vi.fn(async () => head),
+  zipball: vi.fn(async () => new Uint8Array([80, 75])),
+};
+
+const uploads = new Map<string, string>();
+const jobs = new Map<string, { kind: string; polls: number; args: unknown }>();
+const releases: Array<{ project: string; env: string; tag: string }> = [];
+let site: Server;
+let siteUrl = '';
+let nextId = 0;
+const fakeCloud: ProjectsCloud & { putSecret: ReturnType<typeof vi.fn> } = {
+  putObject: async (key, body) =>
+    void uploads.set(
+      key,
+      typeof body === 'string' ? body : `<${body.length} bytes>`,
+    ),
+  startApply: async (action, specKey, commit) => {
+    const id = `apply-${++nextId}`;
+    jobs.set(id, {
+      kind: `apply:${action}`,
+      polls: 0,
+      args: { specKey, commit },
+    });
+    return id;
+  },
+  startBuild: async (o) => {
+    const id = `build-${++nextId}`;
+    jobs.set(id, { kind: 'build', polls: 0, args: o });
+    return id;
+  },
+  job: async (id) => (++jobs.get(id)!.polls >= 2 ? 'succeeded' : 'running'),
+  jobLog: async (id) =>
+    jobs.get(id)!.kind === 'apply:diff'
+      ? 'noise\nStack PoofProject-dev-shop\n[+] AWS::ECR::Repository Repo\nNumber of stacks with differences: 1\n'
+      : 'ok',
+  stackOutputs: async () => ({ QaSiteUrl: siteUrl, ProdSiteUrl: siteUrl }),
+  release: async (project, env, tag) => {
+    const id = `cmd-${++nextId}`;
+    jobs.set(id, { kind: 'release', polls: 0, args: { project, env, tag } });
+    return id;
+  },
+  command: async (id) =>
+    ++jobs.get(id)!.polls >= 2
+      ? { status: 'succeeded', stdout: 'released', stderr: '' }
+      : { status: 'running', stdout: '', stderr: '' },
+  recordRelease: async (project, env, tag) =>
+    void releases.push({ project, env, tag }),
+  putSecret: vi.fn(async () => undefined),
+};
+
+const fakeSecrets = {
+  create: vi.fn(),
+  put: vi.fn(),
+  remove: vi.fn(),
+  isSet: vi.fn(async () => true),
+};
+
+async function waitFor<T>(
+  fn: () => Promise<T>,
+  ok: (v: T) => boolean,
+  ms = 5000,
+): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (ok(v) || Date.now() > end) return v;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+}
+
+describe('Publish (e2e)', () => {
+  let app: INestApplication<App>;
+  let cookie: string;
+  let prisma: PrismaService;
+
+  beforeAll(async () => {
+    site = createServer((req, res) => {
+      res
+        .writeHead(req.url === '/api/health' || req.url === '/' ? 200 : 404)
+        .end('ok');
+    }).listen(0, '127.0.0.1');
+    await new Promise((r) => site.once('listening', r));
+    siteUrl = `http://127.0.0.1:${(site.address() as AddressInfo).port}`;
+
+    const { AppModule } = await import('../src/app.module.js');
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(GitHubService)
+      .useValue(fakeGitHub)
+      .overrideProvider(WORKER_CLIENT)
+      .useValue(fakeWorker)
+      .overrideProvider(SECRET_STORE)
+      .useValue(fakeSecrets)
+      .overrideProvider(PROJECTS_CLOUD)
+      .useValue(fakeCloud)
+      .compile();
+    app = moduleRef.createNestApplication<NestExpressApplication>();
+    applyHttpSecurity(app as unknown as NestExpressApplication);
+    app.use(cookieParser());
+    await app.init();
+    prisma = app.get(PrismaService);
+    await prisma.project.deleteMany();
+    await prisma.agentConnection.deleteMany();
+    await prisma.agentConnection.create({
+      data: {
+        agent: 'claude-code',
+        authKind: 'subscription_token',
+        label: 'Mine',
+        secretId: 'poof/dev/agents/x',
+        isDefault: true,
+        credentialSetAt: new Date(),
+      },
+    });
+    await prisma.project.create({
+      data: {
+        slug: 'shop',
+        name: 'shop',
+        repoPath: 'owner/shop',
+        defaultBranch: 'main',
+        manifest: { name: 'shop' },
+      },
+    });
+    cookie = `${SESSION_COOKIE}=${await app.get(SessionService).create({ githubUserId: 1, githubLogin: 'owner' })}`;
+  });
+
+  afterAll(async () => {
+    await prisma.project.deleteMany();
+    await prisma.agentConnection.deleteMany();
+    await app.close();
+    site.close();
+  });
+
+  const http = () => request(app.getHttpServer());
+  const overview = () =>
+    http()
+      .get('/projects/shop/publish')
+      .set('Cookie', cookie)
+      .then((r) => r.body);
+  const latest = async () => (await overview()).runs[0];
+  const stage = (
+    run: { stages: Array<{ key: string; status: string }> },
+    key: string,
+  ) => run.stages.find((s) => s.key === key)?.status;
+
+  it('publishes: repo access → proposal → diff → approval → apply → build → secrets → QA → promote → prod', async () => {
+    const { body: run } = await http()
+      .post('/projects/shop/publish')
+      .set('Cookie', cookie)
+      .expect(201);
+    expect(run.kind).toBe('publish');
+
+    // Waits until the app is installed on the repo.
+    let r = await waitFor(latest, (x) => x.state === 'waiting');
+    expect(r.stages[0]).toMatchObject({
+      key: 'repo_access',
+      status: 'waiting',
+    });
+    expect(r.stages[0].detail).toContain('installations/new');
+    await http()
+      .post('/projects/shop/publish')
+      .set('Cookie', cookie)
+      .expect(409);
+    installed = true;
+
+    // The factory agent opens the proposal PR; the diff is computed; the run waits for approval.
+    r = await waitFor(latest, (x) => x.state === 'awaiting_approval');
+    expect(r.state).toBe('awaiting_approval');
+    expect(invocations[0]).toMatchObject({
+      phase: 'implement',
+      branch: `poof/publish-${run.id.slice(0, 8)}`,
+      repo: { fullName: 'owner/shop' },
+    });
+    const inv = invocations[0];
+    expect(inv.phase === 'implement' && inv.prompt).toContain('deploy:');
+    expect(r.prUrl).toBe('https://github.com/owner/shop/pull/11');
+    const preview = r.stages.find((s: { key: string }) => s.key === 'preview');
+    expect(preview.output).toContain('AWS::ECR::Repository');
+    // The spec uploaded for the apply job uses the project's slug and the validated deploy section.
+    const specKey = `specs/shop/${run.id}.yaml`;
+    expect(JSON.parse(uploads.get(specKey)!)).toMatchObject({
+      name: 'shop',
+      deploy: { services: [{ name: 'web', port: 3000 }] },
+    });
+    expect([...jobs.values()][0]).toMatchObject({
+      kind: 'apply:diff',
+      args: { specKey, commit: 'c'.repeat(40) },
+    });
+
+    // Approve: merge, apply the stack, build the image, then wait for the secret.
+    await http()
+      .post(`/publish-runs/${run.id}/approve`)
+      .set('Cookie', cookie)
+      .expect(200);
+    r = await waitFor(latest, (x) => stage(x, 'secrets') === 'waiting');
+    expect(stage(r, 'secrets')).toBe('waiting');
+    expect(fakeGitHub.mergePull).toHaveBeenCalledWith(
+      'owner/shop',
+      11,
+      expect.any(String),
+    );
+    const build = [...jobs.values()].find((j) => j.kind === 'build')!;
+    expect(build.args).toMatchObject({
+      project: 'shop',
+      dockerfile: 'Dockerfile',
+      context: '.',
+      tag: expect.stringMatching(/^1111111-[0-9a-f]{8}$/),
+    });
+    let o = await overview();
+    expect(o.project).toMatchObject({
+      qaUrl: siteUrl,
+      prodUrl: siteUrl,
+      publishState: 'publishing',
+    });
+    expect(o.secrets).toEqual([{ name: 'API_KEY', set: false, setAt: null }]);
+
+    // Secrets are write-only and must be named by the spec.
+    await http()
+      .put('/projects/shop/secrets/OTHER')
+      .set('Cookie', cookie)
+      .send({ value: 'x' })
+      .expect(404);
+    await http()
+      .put('/projects/shop/secrets/API_KEY')
+      .set('Cookie', cookie)
+      .send({ value: 'two\nlines' })
+      .expect(400);
+    const set = await http()
+      .put('/projects/shop/secrets/API_KEY')
+      .set('Cookie', cookie)
+      .send({ value: 'sk-test-value' })
+      .expect(200);
+    expect(set.body).toEqual({ name: 'API_KEY', set: true });
+    expect(fakeCloud.putSecret).toHaveBeenCalledWith(
+      'shop',
+      'API_KEY',
+      'sk-test-value',
+    );
+
+    // QA release and check, then the promotion gate.
+    r = await waitFor(latest, (x) => x.state === 'awaiting_promotion');
+    expect(r.state).toBe('awaiting_promotion');
+    expect(releases).toEqual([
+      {
+        project: 'shop',
+        env: 'qa',
+        tag: build.args && (build.args as { tag: string }).tag,
+      },
+    ]);
+    await http()
+      .post(`/publish-runs/${run.id}/approve`)
+      .set('Cookie', cookie)
+      .expect(200);
+    r = await waitFor(latest, (x) => x.state === 'live');
+    expect(r.state).toBe('live');
+    expect(stage(r, 'verify_prod')).toBe('passed');
+
+    o = await overview();
+    expect(o.project).toMatchObject({
+      publishState: 'published',
+      releasedSha: SHA1,
+    });
+    expect(
+      o.releases
+        .map((x: { env: string; status: string }) => `${x.env}:${x.status}`)
+        .sort(),
+    ).toEqual(['prod:live', 'qa:live']);
+    // The secret value is never stored by Poof.
+    const dump =
+      JSON.stringify(
+        await prisma.$queryRawUnsafe('SELECT * FROM project_secrets'),
+      ) + JSON.stringify(await prisma.runEvent.findMany());
+    expect(dump).not.toContain('sk-test-value');
+  });
+
+  it('starts a release run on a new commit and skips the diff when the spec is unchanged', async () => {
+    head = SHA2;
+    await app.get(PublishService).watchMerges();
+    let r = await waitFor(
+      latest,
+      (x) => x.kind === 'release' && x.state === 'awaiting_promotion',
+    );
+    expect(r).toMatchObject({ kind: 'release', state: 'awaiting_promotion' });
+    expect(['preview', 'approval', 'apply'].map((k) => stage(r, k))).toEqual([
+      'skipped',
+      'skipped',
+      'skipped',
+    ]);
+    expect(stage(r, 'secrets')).toBe('passed');
+
+    // Watching again doesn't start a second run while one is active.
+    await app.get(PublishService).watchMerges();
+    expect(
+      (await overview()).runs.filter(
+        (x: { kind: string }) => x.kind === 'release',
+      ),
+    ).toHaveLength(1);
+
+    // Rejecting the promotion leaves prod on the previous release.
+    await http()
+      .post(`/publish-runs/${r.id}/reject`)
+      .set('Cookie', cookie)
+      .expect(200);
+    r = await waitFor(latest, (x) => x.state === 'rejected');
+    expect(r.state).toBe('rejected');
+    await http()
+      .post(`/publish-runs/${r.id}/retry`)
+      .set('Cookie', cookie)
+      .expect(409);
+    expect((await overview()).project.releasedSha).toBe(SHA1);
+    // The same commit isn't retried automatically.
+    await app.get(PublishService).watchMerges();
+    expect(
+      (await overview()).runs.filter(
+        (x: { kind: string }) => x.kind === 'release',
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('rolls prod back to an earlier release', async () => {
+    const o = await overview();
+    const qa = o.releases.find(
+      (x: { env: string; status: string }) =>
+        x.env === 'qa' && x.status === 'superseded',
+    );
+    const { body: run } = await http()
+      .post('/projects/shop/rollback')
+      .set('Cookie', cookie)
+      .send({ env: 'qa', releaseId: qa.id })
+      .expect(201);
+    expect(run.kind).toBe('rollback');
+    const r = await waitFor(
+      latest,
+      (x) => x.id === run.id && x.state === 'live',
+    );
+    expect(r.stages.map((s: { key: string }) => s.key)).toEqual([
+      'release_qa',
+      'test_qa',
+    ]);
+    expect(releases.at(-1)).toEqual({
+      project: 'shop',
+      env: 'qa',
+      tag: qa.imageTag,
+    });
+  });
+
+  it('resumes an interrupted stage from the database', async () => {
+    // A stage left "running" with a recorded job id (as after an API restart) is picked up by the tick.
+    const run = await prisma.run.findFirstOrThrow({
+      where: { kind: 'rollback' },
+    });
+    const id = `build-${++nextId}`;
+    jobs.set(id, { kind: 'release', polls: 0, args: {} });
+    const resumed = await prisma.run.create({
+      data: {
+        projectId: run.projectId,
+        kind: 'rollback',
+        prompt: 'resume test',
+        origin: 'publish',
+        branch: 'n/a',
+        state: 'running',
+        data: { tag: 'abc1234-00000000', sha: SHA1 },
+        stages: {
+          create: [
+            {
+              key: 'release_qa',
+              position: 0,
+              status: 'running',
+              external: { commandId: id },
+            },
+            { key: 'test_qa', position: 1 },
+          ],
+        },
+      },
+    });
+    const done = await waitFor(
+      () => prisma.run.findUniqueOrThrow({ where: { id: resumed.id } }),
+      (x) => x.state === 'live',
+    );
+    expect(done.state).toBe('live');
+    expect(releases.at(-1)).toEqual({
+      project: 'shop',
+      env: 'qa',
+      tag: 'abc1234-00000000',
+    });
+  });
+});

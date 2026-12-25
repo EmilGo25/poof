@@ -36,6 +36,7 @@ FACTORY_RUNTIME_ARN=$(param factory-runtime-arn)
 FACTORY_RUNTIME_QUALIFIER=live
 CLAUDE_TOKEN_SECRET_ID=poof/$STAGE/claude-oauth-token
 BEDROCK_CHAT_MODEL_ID=eu.anthropic.claude-sonnet-4-6
+POOF_PUBLISH_ENABLED=$([ -n "$(aws ssm get-parameter --name "/poof-projects/$STAGE/platform/host-instance-id" --query Parameter.Value --output text 2>/dev/null)" ] && echo true || echo false)
 CONF
 printf '%s' "$GITHUB_APP" > "$OUT/github-app.json"
 chown 1000:1000 "$OUT/github-app.json"   # the api container runs as uid 1000 (node)

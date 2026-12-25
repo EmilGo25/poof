@@ -38,6 +38,10 @@ export interface PoofConfig {
   workerUrl: string;
   factoryRuntimeArn: string | null;
   factoryRuntimeQualifier: string;
+  /** Full commit of the running Poof build; the apply job checks out infra/projects at it (D37). */
+  poofCommit: string | null;
+  /** Publish runs need the projects platform (PoofProjects-<stage>); off locally unless set. */
+  publishEnabled: boolean;
 }
 
 export function loadConfig(): PoofConfig {
@@ -64,6 +68,8 @@ export function loadConfig(): PoofConfig {
     workerUrl: process.env.WORKER_URL ?? 'http://localhost:8080',
     factoryRuntimeArn: process.env.FACTORY_RUNTIME_ARN ?? null,
     factoryRuntimeQualifier: process.env.FACTORY_RUNTIME_QUALIFIER ?? 'live',
+    poofCommit: /^[0-9a-f]{40}$/.test(process.env.POOF_COMMIT ?? '') ? process.env.POOF_COMMIT! : null,
+    publishEnabled: process.env.POOF_PUBLISH_ENABLED === 'true',
   };
 }
 

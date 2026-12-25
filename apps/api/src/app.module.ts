@@ -18,12 +18,15 @@ import { ConnectionsController } from './agents/connections.controller.js';
 import { ConnectionsService } from './agents/connections.service.js';
 import { AwsSecretStore, SECRET_STORE } from './agents/secret-store.js';
 import { PrismaModule } from './prisma/prisma.module.js';
+import { AwsProjectsCloud, PROJECTS_CLOUD } from './publish/cloud.js';
+import { PublishController } from './publish/publish.controller.js';
+import { PublishService } from './publish/publish.service.js';
 import { ProjectsController } from './projects/projects.controller.js';
 import { ProjectsService } from './projects/projects.service.js';
 
 @Module({
   imports: [ConfigModule, PrismaModule],
-  controllers: [HealthController, SetupController, AuthController, ProjectsController, BedrockController, RunsController, ConnectionsController],
+  controllers: [HealthController, SetupController, AuthController, ProjectsController, BedrockController, RunsController, ConnectionsController, PublishController],
   providers: [
     GitHubAppStore,
     GitHubService,
@@ -32,6 +35,8 @@ import { ProjectsService } from './projects/projects.service.js';
     BedrockService,
     RunsService,
     ConnectionsService,
+    PublishService,
+    { provide: PROJECTS_CLOUD, useClass: AwsProjectsCloud },
     { provide: SECRET_STORE, useClass: AwsSecretStore },
     workerClientProvider,
     { provide: APP_GUARD, useClass: OwnerGuard },

@@ -74,7 +74,8 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
 
   list(projectId?: string) {
     return this.prisma.run.findMany({
-      where: projectId ? { projectId } : undefined,
+      // Publish, release and rollback runs have their own page (src/publish).
+      where: { kind: 'change', ...(projectId ? { projectId } : {}) },
       orderBy: { createdAt: 'desc' },
       take: 50,
       include: { project: { select: { slug: true, name: true, icon: true, repoPath: true } } },
@@ -278,7 +279,8 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
     await this.prisma.run.update({ where: { id: runId }, data: { state } });
   }
 
-  private emit(runId: string, e: RunEventInput): Promise<void> {
+  /** Appends an event to a run's log and live stream (also used by Publish runs). */
+  emit(runId: string, e: RunEventInput): Promise<void> {
     return this.record(runId, event(e));
   }
 
@@ -293,7 +295,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
     return seq;
   }
 
-  private async record(runId: string, e: RunEvent): Promise<void> {
+  async record(runId: string, e: RunEvent): Promise<void> {
     const seq = await this.nextSeq(runId);
     await this.prisma.runEvent.create({
       data: { runId, seq, type: e.type, payload: e as unknown as Prisma.InputJsonValue, ts: new Date(e.ts) },
