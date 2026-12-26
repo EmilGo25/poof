@@ -19,6 +19,8 @@ pin_deploy_value host-ami "$ROOT/infra/aws/.host-ami.$STAGE" \
 pin_deploy_value factory-image-tag "$ROOT/infra/aws/.factory-image-tag.$STAGE" ''
 
 if [ -z "${SKIP_INFRA:-}" ]; then
+  # The CDK apps import shared names from the compiled @poof/manifest package.
+  npm run build --silent -w @poof/manifest --prefix "$ROOT"
   echo "› cdk deploy PoofProjects-$STAGE PoofCore-$STAGE"
   (cd "$ROOT/infra/aws" && npx cdk deploy "PoofProjects-$STAGE" "PoofCore-$STAGE" $(cdk_profile) -c stage="$STAGE" \
     --require-approval never --outputs-file "$ROOT/infra/aws/outputs.$STAGE.json")

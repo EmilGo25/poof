@@ -27,6 +27,7 @@ deploy_param_put factory-image-tag "$TAG"
 # SKIP_INFRA=1: only push (CI runs one `cdk deploy` afterwards, via deploy-host.sh).
 [ -n "${SKIP_INFRA:-}" ] && { echo "› pushed $TAG (infra deploy skipped)"; exit 0; }
 echo "› deploying PoofCore-$STAGE with factoryImageTag=$TAG"
+npm run build --silent -w @poof/manifest --prefix "$ROOT"   # the CDK app imports its shared names
 cd "$ROOT/infra/aws"
 npx cdk deploy "PoofCore-$STAGE" $(cdk_profile) -c stage="$STAGE" -c factoryImageTag="$TAG" --require-approval never \
   --outputs-file "$ROOT/infra/aws/outputs.$STAGE.json"
