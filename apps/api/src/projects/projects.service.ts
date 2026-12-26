@@ -1,6 +1,6 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { allocatePorts, parseManifest, type PoofManifest } from '@poof/manifest';
-import { GitHubService } from '../github/github.service.js';
+import { GitHubService, type Repo } from '../github/github.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { isPortOpen } from './port-probe.js';
@@ -51,14 +51,42 @@ export class ProjectsService {
     );
   }
 
-  /** Repos the GitHub App can access, flagged when already registered. */
-  async availableRepos() {
-    const [repos, registered] = await Promise.all([
-      this.github.listInstallationRepos(),
+  /**
+   * Repos the owner can register: every repo the GitHub App can access, plus the owner's public
+   * repos it can't access yet (access: 'needed', with where to grant it). Private repos the app
+   * isn't installed on can't be listed by a GitHub App; the page links to the installation for those.
+   */
+  async availableRepos(ownerLogin: string) {
+    const installations = await this.github.listInstallations();
+    const [installed, publicRepos, registered] = await Promise.all([
+      this.github.listInstallationRepos(installations),
+      this.github.listOwnerPublicRepos(ownerLogin, installations),
       this.prisma.project.findMany({ select: { repoPath: true } }),
     ]);
     const taken = new Set(registered.map((r) => r.repoPath.toLowerCase()));
-    return repos.map((r) => ({ ...r, registered: taken.has(r.fullName.toLowerCase()) }));
+    const reachable = new Set(installed.map((r) => r.fullName.toLowerCase()));
+    const ownerGrantUrl = await this.github.grantUrl(ownerLogin, installations);
+    const view = (r: Repo, access: 'granted' | 'needed') => ({
+      fullName: r.fullName,
+      name: r.name,
+      private: r.private,
+      description: r.description,
+      pushedAt: r.pushedAt,
+      htmlUrl: r.htmlUrl,
+      registered: taken.has(r.fullName.toLowerCase()),
+      access,
+      ...(access === 'needed' ? { grantUrl: ownerGrantUrl } : {}),
+    });
+    const repos = [
+      ...installed.map((r) => view(r, 'granted')),
+      ...publicRepos.filter((r) => !reachable.has(r.fullName.toLowerCase())).map((r) => view(r, 'needed')),
+    ].sort((a, b) => (b.pushedAt ?? '').localeCompare(a.pushedAt ?? ''));
+    return { repos, grantUrl: ownerGrantUrl };
+  }
+
+  /** Whether the GitHub App can reach a repo yet (polled while the owner grants access on GitHub). */
+  async repoAccess(fullName: string) {
+    return { granted: await this.github.isInstalled(fullName) };
   }
 
   async register(input: RegisterProjectInput) {

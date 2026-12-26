@@ -11,8 +11,7 @@ export interface GitHubUser {
   name: string | null;
 }
 
-export interface InstallationRepo {
-  installationId: number;
+export interface Repo {
   fullName: string;
   name: string;
   private: boolean;
@@ -21,6 +20,38 @@ export interface InstallationRepo {
   pushedAt: string | null;
   htmlUrl: string;
 }
+
+export interface InstallationRepo extends Repo {
+  installationId: number;
+}
+
+export interface Installation {
+  id: number;
+  account: string;
+  accountType: 'User' | 'Organization';
+}
+
+interface GitHubRepo {
+  full_name: string;
+  name: string;
+  private: boolean;
+  default_branch: string;
+  description: string | null;
+  pushed_at: string | null;
+  html_url: string;
+}
+
+const toRepo = (r: GitHubRepo): Repo => ({
+  fullName: r.full_name,
+  name: r.name,
+  private: r.private,
+  defaultBranch: r.default_branch,
+  description: r.description,
+  pushedAt: r.pushed_at,
+  htmlUrl: r.html_url,
+});
+
+const byPushed = (a: Repo, b: Repo) => (b.pushedAt ?? '').localeCompare(a.pushedAt ?? '');
 
 export class GitHubError extends Error {
   constructor(
@@ -123,41 +154,63 @@ export class GitHubService {
     return res.token;
   }
 
-  async listInstallationRepos(): Promise<InstallationRepo[]> {
-    const installations = await this.request<Array<{ id: number }>>('/app/installations', {
-      token: await this.appJwt(),
-    });
+  /** Accounts (users or orgs) the app is installed on. */
+  async listInstallations(): Promise<Installation[]> {
+    const res = await this.request<Array<{ id: number; account: { login: string; type: string } | null }>>(
+      '/app/installations',
+      { token: await this.appJwt() },
+    );
+    return res
+      .filter((i) => i.account)
+      .map((i) => ({ id: i.id, account: i.account!.login, accountType: i.account!.type === 'Organization' ? 'Organization' : 'User' }));
+  }
+
+  async listInstallationRepos(installations?: Installation[]): Promise<InstallationRepo[]> {
     const repos: InstallationRepo[] = [];
-    for (const inst of installations) {
+    for (const inst of installations ?? (await this.listInstallations())) {
       const token = await this.installationToken(inst.id);
       for (let page = 1; page <= 10; page++) {
-        const res = await this.request<{
-          repositories: Array<{
-            full_name: string;
-            name: string;
-            private: boolean;
-            default_branch: string;
-            description: string | null;
-            pushed_at: string | null;
-            html_url: string;
-          }>;
-        }>(`/installation/repositories?per_page=100&page=${page}`, { token });
-        for (const r of res.repositories) {
-          repos.push({
-            installationId: inst.id,
-            fullName: r.full_name,
-            name: r.name,
-            private: r.private,
-            defaultBranch: r.default_branch,
-            description: r.description,
-            pushedAt: r.pushed_at,
-            htmlUrl: r.html_url,
-          });
-        }
+        const res = await this.request<{ repositories: GitHubRepo[] }>(
+          `/installation/repositories?per_page=100&page=${page}`,
+          { token },
+        );
+        for (const r of res.repositories) repos.push({ installationId: inst.id, ...toRepo(r) });
         if (res.repositories.length < 100) break;
       }
     }
-    return repos.sort((a, b) => (b.pushedAt ?? '').localeCompare(a.pushedAt ?? ''));
+    return repos.sort(byPushed);
+  }
+
+  /**
+   * The owner's own public repositories, installed or not. GitHub doesn't let a GitHub App list
+   * private repositories it isn't installed on, so those reach Poof only through the installation.
+   * Read with an installation token when there is one (higher rate limit), else anonymously.
+   */
+  async listOwnerPublicRepos(login: string, installations?: Installation[]): Promise<Repo[]> {
+    const first = (installations ?? (await this.listInstallations()))[0];
+    const token = first ? await this.installationToken(first.id) : undefined;
+    const repos: Repo[] = [];
+    for (let page = 1; page <= 10; page++) {
+      const res = await this.request<Array<GitHubRepo & { archived: boolean }>>(
+        `/users/${encodeURIComponent(login)}/repos?type=owner&sort=pushed&per_page=100&page=${page}`,
+        { token },
+      );
+      for (const r of res) if (!r.archived && !r.private) repos.push(toRepo(r));
+      if (res.length < 100) break;
+    }
+    return repos.sort(byPushed);
+  }
+
+  /**
+   * Where the owner grants the app access to more repositories of an account: the existing
+   * installation's settings when there is one (GitHub has no URL that preselects a repo), else a new installation.
+   */
+  async grantUrl(account: string, installations: Installation[]): Promise<string> {
+    const inst = installations.find((i) => i.account.toLowerCase() === account.toLowerCase());
+    if (!inst) return this.installUrl();
+    return inst.accountType === 'Organization'
+      ? `https://github.com/organizations/${encodeURIComponent(inst.account)}/settings/installations/${inst.id}`
+      : `https://github.com/settings/installations/${inst.id}`;
   }
 
   /** Installation that covers a repository. */

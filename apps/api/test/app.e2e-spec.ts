@@ -28,8 +28,18 @@ const repo = (name: string): InstallationRepo => ({
   htmlUrl: `https://github.com/owner/${name}`,
 });
 
+const GRANT_URL = 'https://github.com/settings/installations/1';
+
 const fakeGitHub = {
+  listInstallations: vi.fn(async () => [{ id: 1, account: 'owner', accountType: 'User' }]),
   listInstallationRepos: vi.fn(async () => [repo('form-filler'), repo('with-manifest')]),
+  // Public repos of the owner: one the app already reaches, one it doesn't.
+  listOwnerPublicRepos: vi.fn(async () => [
+    { ...repo('form-filler'), private: false },
+    { ...repo('public-only'), private: false, pushedAt: '2026-12-20T00:00:00Z' },
+  ]),
+  grantUrl: vi.fn(async () => GRANT_URL),
+  isInstalled: vi.fn(async (fullName: string) => fullName !== 'owner/public-only'),
   readFile: vi.fn(async (_id: number, fullName: string) =>
     fullName === 'owner/with-manifest'
       ? 'name: with-manifest\nicon: "🧪"\nenvs: { prod: { port: 3500 }, qa: { port: 3501 } }\n'
@@ -125,8 +135,26 @@ describe('Poof API (e2e)', () => {
     expect(list.body[0].environments[0]).toMatchObject({ name: 'prod', url: 'http://localhost:3010' });
     expect(typeof list.body[0].environments[0].up).toBe('boolean');
 
-    const repos = await request(app.getHttpServer()).get('/projects/available-repos').set('Cookie', cookie).expect(200);
-    expect(repos.body.every((r: { registered: boolean }) => r.registered)).toBe(true);
+    const res = await request(app.getHttpServer()).get('/projects/available-repos').set('Cookie', cookie).expect(200);
+    const repos = res.body.repos as Array<{ fullName: string; registered: boolean; access: string; grantUrl?: string }>;
+    // Installed repos once each, plus the public repo the app can't reach yet, newest first.
+    expect(repos.map((r) => r.fullName)).toEqual(['owner/public-only', 'owner/form-filler', 'owner/with-manifest']);
+    expect(repos[0]).toMatchObject({ access: 'needed', grantUrl: GRANT_URL, registered: false });
+    expect(repos.slice(1).every((r) => r.access === 'granted' && r.registered && !r.grantUrl)).toBe(true);
+    expect(res.body.grantUrl).toBe(GRANT_URL);
+    expect(fakeGitHub.listOwnerPublicRepos).toHaveBeenCalledWith('owner', expect.any(Array));
+  });
+
+  it('reports whether the app can reach a repo yet, and refuses to register one it cannot', async () => {
+    const check = (repo: string) => request(app.getHttpServer()).get('/projects/repo-access').query({ repo }).set('Cookie', cookie);
+    expect((await check('owner/public-only').expect(200)).body).toEqual({ granted: false });
+    expect((await check('owner/form-filler').expect(200)).body).toEqual({ granted: true });
+    await check('not a repo').expect(400);
+    await request(app.getHttpServer())
+      .post('/projects')
+      .set('Cookie', cookie)
+      .send({ repoFullName: 'owner/public-only' })
+      .expect(404);
   });
 
   it('deletes a project', async () => {

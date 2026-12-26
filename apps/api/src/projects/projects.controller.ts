@@ -1,9 +1,12 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Post } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, HttpCode, Param, Post, Query, Req } from '@nestjs/common';
+import type { AuthedRequest } from '../auth/owner.guard.js';
 import { z } from 'zod';
 import { ProjectsService } from './projects.service.js';
 
+const repoName = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
+
 const registerSchema = z.object({
-  repoFullName: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  repoFullName: repoName,
   name: z.string().min(1).max(60).optional(),
   icon: z.string().max(8).optional(),
 });
@@ -18,8 +21,14 @@ export class ProjectsController {
   }
 
   @Get('available-repos')
-  availableRepos() {
-    return this.projects.availableRepos();
+  availableRepos(@Req() req: AuthedRequest) {
+    if (!req.owner) throw new ForbiddenException();
+    return this.projects.availableRepos(req.owner.githubLogin);
+  }
+
+  @Get('repo-access')
+  repoAccess(@Query('repo') repo: unknown) {
+    return this.projects.repoAccess(repoName.parse(repo));
   }
 
   @Post()

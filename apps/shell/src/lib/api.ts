@@ -69,6 +69,15 @@ export interface AvailableRepo {
   pushedAt: string | null;
   htmlUrl: string;
   registered: boolean;
+  /** granted: the Poof GitHub App can reach it. needed: grant access on GitHub (grantUrl) first. */
+  access: "granted" | "needed";
+  grantUrl?: string;
+}
+
+export interface AvailableRepos {
+  repos: AvailableRepo[];
+  /** Where to give the app access to more repos, private ones included. */
+  grantUrl: string;
 }
 
 export type RunState =

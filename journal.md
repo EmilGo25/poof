@@ -308,3 +308,12 @@ Implementation decisions made while building phase 0:
   - makes a volume from each host's newest snapshot, attaches it, mounts it read-only, checks the Postgres data directories are there, then deletes it.
 - HOSTING.md has a Restore section covering a failed disk or bad data (replace the root volume from a snapshot), a lost server (new host, then copy the data from a snapshot volume or the dump) and a bad migration (the pre-migration dump or a snapshot).
 - Found while writing the drill: the databases are bind mounts under `/var/lib/poof*`, not Docker volumes.
+
+### Register any repo (2026-12-26)
+- The owner couldn't see all their repos on the registration page: it listed only repos the Poof GitHub App is installed on, and the hosted app was installed on a few selected repos. They chose to have the page list everything and ask for access when needed, rather than installing the app on all repositories.
+- GitHub doesn't let a GitHub App list private repos it isn't installed on, and documents no URL that preselects a repo on the installation page. So:
+  - the page lists every repo the app can reach, plus the owner's own public repos it can't reach yet;
+  - those show **Grant access**, which opens the app's installation settings on GitHub; the page polls until Poof can reach the repo, then finishes the registration;
+  - a "Private repo not listed?" link opens the same settings, and the list refreshes when the owner comes back.
+- The app's access stays limited to the repos the owner picks. New API route: `GET /projects/repo-access?repo=owner/name`.
+- Also fixed the step 3b deploy: DLM accepts only letters, digits, spaces, `_` and `-` in a policy description. A test now checks it.
