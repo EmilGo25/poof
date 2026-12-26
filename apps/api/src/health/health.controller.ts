@@ -26,6 +26,8 @@ export class HealthController {
     return {
       ok: db,
       db,
+      // The commit this API was built from (public repo), so deploys can check the new release is serving.
+      commit: this.config.poofCommit ?? null,
       githubApp: app ? { slug: app.slug, url: app.html_url } : null,
       setupUrl: `${this.config.apiOrigin}/setup/github-app`,
       loginUrl: `${this.config.apiOrigin}/auth/github/login`,

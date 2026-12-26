@@ -317,3 +317,15 @@ Implementation decisions made while building phase 0:
   - a "Private repo not listed?" link opens the same settings, and the list refreshes when the owner comes back.
 - The app's access stays limited to the repos the owner picks. New API route: `GET /projects/repo-access?repo=owner/name`.
 - Also fixed the step 3b deploy: DLM accepts only letters, digits, spaces, `_` and `-` in a policy description. A test now checks it.
+
+### Poof host disk full; deploys reported green (2026-12-26)
+- After PR #15 the hosted API still lacked the new route. The rollout log on the host shows `no space left on device` while pulling the new shell image: `poof.service` failed and the previous release's containers kept serving.
+- Two bugs hid it:
+  - the rollout's SSM status came from its last command (`journalctl`), so a failed restart still showed Success;
+  - the deploy then only checked that `/api/health` answered, which the old containers did.
+- Cause of the full disk: each release is two images of several GB unpacked, and the host pruned only images older than 7 days. About eight deploys in one day filled the 20 GB root volume.
+- Fixes:
+  - `infra/host/deploy.sh` removes every image no container uses before pulling, and again after switching, so the host keeps one release (older ones can be pulled from ECR for a rollback);
+  - the rollout command exits with `systemctl restart`'s status;
+  - `/api/health` reports the commit the API was built from, and `scripts/deploy-host.sh` waits until it matches the deployed commit.
+- While the disk was full, SSM commands on the host failed with status `AccessDenied` and no output.
