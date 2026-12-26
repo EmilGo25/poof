@@ -441,6 +441,9 @@ function Publish({ slug }: { slug: string }) {
   const { project, access } = overview;
   const waitingAt = current?.stages.find((s) => s.status === "waiting")?.key;
   const canStart = overview.enabled && project.publishState === "unpublished" && !activeId;
+  // After a failed publish run, Retry continues it on the same PR; a new run opens another PR.
+  const lastPublish = overview.runs.find((r) => r.kind === "publish");
+  const startOver = lastPublish?.state === "failed";
   const decide = (d: "approve" | "reject") => current && act(() => api(`/publish-runs/${current.id}/${d}`, { method: "POST" }));
 
   return (
@@ -457,8 +460,16 @@ function Publish({ slug }: { slug: string }) {
           <p className="font-mono text-sm text-muted-foreground">{project.repoPath}</p>
         </div>
         {canStart && (
-          <Button disabled={busy} onClick={() => act(() => api(`/projects/${slug}/publish`, { method: "POST" }))}>
-            <Rocket /> Publish to AWS
+          <Button
+            variant={startOver ? "outline" : "default"}
+            disabled={busy}
+            title={startOver ? "Abandons the failed run and opens a new proposal PR" : undefined}
+            onClick={() => {
+              if (!startOver || window.confirm("Start a new publish run? It opens a new proposal PR; use Retry to continue the failed run instead."))
+                void act(() => api(`/projects/${slug}/publish`, { method: "POST" }));
+            }}
+          >
+            <Rocket /> {startOver ? "Start over" : "Publish to AWS"}
           </Button>
         )}
       </div>

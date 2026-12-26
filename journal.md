@@ -344,3 +344,7 @@ Implementation decisions made while building phase 0:
 - API: the overview now also returns repo access, each run's proposed spec, commit and image tag, and stages without their AWS job ids. The project list includes the publish state.
 - Checked in the browser against seeded local data (an approval gate, then a promote gate), then removed the seed.
 - Deferred: per-test e2e results, commits since prod, and project alarms on the page.
+
+### Publish pilot, first failure: poof.yaml read as JSON (2026-12-26)
+- The form-filler pilot's proposal step passed (PR #1 opened), then Preview failed: `Unexpected token 'd', "deploy: "... is not valid JSON`.
+- GitHub returns a raw file read (`Accept: application/vnd.github.raw+json`) with that same media type, and the API's HTTP helper parsed any response whose type contained `json`. Raw reads are now kept as text, with a unit test. The e2e fake returned plain text, which is why the tests didn't catch it.

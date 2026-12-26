@@ -53,6 +53,15 @@ const toRepo = (r: GitHubRepo): Repo => ({
 
 const byPushed = (a: Repo, b: Repo) => (b.pushedAt ?? '').localeCompare(a.pushedAt ?? '');
 
+/**
+ * Whether a GitHub response body is JSON. A file read with `Accept: application/vnd.github.raw+json`
+ * comes back with that media type even though the body is the raw file (YAML, Markdown, …).
+ */
+export function isJsonBody(contentType: string | null): boolean {
+  const type = (contentType ?? '').toLowerCase();
+  return type.includes('json') && !type.includes('vnd.github.raw');
+}
+
 export class GitHubError extends Error {
   constructor(
     message: string,
@@ -90,8 +99,7 @@ export class GitHubService {
       throw new GitHubError(`GitHub ${rest.method ?? 'GET'} ${path} → ${res.status}: ${body.slice(0, 300)}`, res.status);
     }
     if (res.status === 204) return undefined as T;
-    const type = res.headers.get('content-type') ?? '';
-    return (type.includes('json') ? await res.json() : await res.text()) as T;
+    return (isJsonBody(res.headers.get('content-type')) ? await res.json() : await res.text()) as T;
   }
 
   // ---- App manifest flow (creates the owner's GitHub App) ----
