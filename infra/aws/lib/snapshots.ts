@@ -37,7 +37,9 @@ export class HostSnapshots extends Construct {
     });
 
     this.policy = new dlm.CfnLifecyclePolicy(this, 'Policy', {
-      description: `Poof ${stage}: hourly host snapshots, kept ${retain}`,
+      // DLM allows only [0-9A-Za-z _-] here (max 500): no colons or commas. stage is 'dev' | 'prod'
+      // and retain a number, so the interpolations can't add other characters.
+      description: `Poof ${stage} hourly host snapshots - kept ${retain}`,
       state: 'ENABLED',
       executionRoleArn: role.roleArn,
       policyDetails: {

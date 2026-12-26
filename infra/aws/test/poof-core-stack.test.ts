@@ -283,6 +283,20 @@ describe('PoofCoreStack monitoring', () => {
       TreatMissingData: 'breaching',
     });
   });
+
+  it('gives the snapshot policy and its schedules names DLM accepts', () => {
+    // DLM rejects anything outside [0-9A-Za-z _-] at deploy time; synth does not check it.
+    const allowed = /^[0-9A-Za-z _-]+$/;
+    const policies = Object.values(t.findResources('AWS::DLM::LifecyclePolicy'));
+    expect(policies).toHaveLength(1);
+    const props = policies[0].Properties;
+    expect(props.Description).toMatch(allowed);
+    expect(props.Description.length).toBeLessThanOrEqual(500);
+    for (const s of props.PolicyDetails.Schedules) {
+      expect(s.Name).toMatch(allowed);
+      expect(s.Name.length).toBeLessThanOrEqual(120);
+    }
+  });
 });
 
 describe('PoofCoreStack without a host', () => {
