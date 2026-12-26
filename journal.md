@@ -299,3 +299,12 @@ Implementation decisions made while building phase 0:
 - The API image now carries its own commit (`POOF_COMMIT` build arg): the apply job checks out the stack code at exactly that commit. Publish turns on when the projects platform exists.
 - The apply job calls the workspace's pinned CDK CLI directly; `npx cdk` printed `Unknown option(s): --`.
 - Tests: graph and diff extraction (unit), and an e2e run of a whole publish, a release on merge, a rejected promotion, a rollback, and a resume from the database, against a fake AWS and GitHub.
+
+### Publish v1, step 3b: data protection (2026-12-25)
+- The owner asked what happens to the data if a server is lost. The answer was "up to a day, from the S3 dumps", so they asked for hourly snapshots and a restore drill.
+- `infra/aws/lib/snapshots.ts` (core stack): a Data Lifecycle Manager policy snapshots every instance tagged `poof:snapshots=hourly` each hour and keeps 48 (2 days). It covers both hosts with one policy; the projects host is tagged in its own stack. The DLM role uses AWS's managed service-role policy and trusts only this account. Two alarms go to the alerts topic: a failed snapshot, and no completed snapshot in 3 hours (missing data counts as breaching, so a disabled policy is noticed). About $1–2 a month.
+- `scripts/restore-drill.sh`, run from the owner's machine:
+  - restores the newest dumps into a throwaway local Postgres and compares row counts with the live database (counts only, the dump is deleted);
+  - makes a volume from each host's newest snapshot, attaches it, mounts it read-only, checks the Postgres data directories are there, then deletes it.
+- HOSTING.md has a Restore section covering a failed disk or bad data (replace the root volume from a snapshot), a lost server (new host, then copy the data from a snapshot volume or the dump) and a bad migration (the pre-migration dump or a snapshot).
+- Found while writing the drill: the databases are bind mounts under `/var/lib/poof*`, not Docker volumes.

@@ -31,3 +31,6 @@ export const PROJECT_TAG = 'poof:project';
 /** CloudFront tells the host's Caddy which project and environment a request is for. */
 export const PROJECT_HEADER = 'X-Poof-Project';
 export const ORIGIN_HEADER = 'X-Poof-Origin';
+
+/** Instances with this tag get hourly EBS snapshots (Data Lifecycle Manager, infra/aws/lib/snapshots.ts). */
+export const SNAPSHOT_TAG = { key: 'poof:snapshots', value: 'hourly' } as const;

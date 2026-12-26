@@ -9,6 +9,7 @@ import { controlPolicyName } from '../../projects/lib/names.js';
 import { GithubDeploy } from './github-deploy.js';
 import { PoofHost } from './host.js';
 import { PoofMonitoring } from './monitoring.js';
+import { HostSnapshots } from './snapshots.js';
 
 export interface PoofCoreStackProps extends StackProps {
   /** dev now; prod becomes a second AWS project at the hosted phase (D13). */
@@ -231,12 +232,14 @@ export class PoofCoreStack extends Stack {
       });
     }
 
-    new PoofMonitoring(this, 'Monitoring', {
+    const monitoring = new PoofMonitoring(this, 'Monitoring', {
       stage,
       factoryRuntime:
         this.factoryRuntimeArn && this.factoryRuntimeId ? { arn: this.factoryRuntimeArn, id: this.factoryRuntimeId } : undefined,
       host: host ? { instanceId: host.instance.instanceId, url: `https://${host.distribution.distributionDomainName}` } : undefined,
     });
+    // Hourly snapshots of every tagged host: Poof's and the projects host (D37 step 3b).
+    if (host) new HostSnapshots(this, 'Snapshots', { stage, alerts: monitoring.topic });
 
     if (props.githubDeploy) {
       new GithubDeploy(this, 'GithubDeploy', { stage, ...props.githubDeploy, hostInstanceArn: host?.instanceArn });

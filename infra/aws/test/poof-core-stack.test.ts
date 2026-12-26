@@ -257,4 +257,37 @@ describe('PoofCoreStack monitoring', () => {
     const [instance] = Object.values(t.findResources('AWS::EC2::Instance'));
     expect(JSON.stringify(instance)).not.toContain('DeleteOnTermination');
   });
+
+  it('snapshots tagged hosts every hour, keeps 2 days, and alarms on failed or missing snapshots', () => {
+    t.hasResourceProperties('AWS::EC2::Instance', {
+      Tags: Match.arrayWith([{ Key: 'poof:snapshots', Value: 'hourly' }]),
+    });
+    t.hasResourceProperties('AWS::DLM::LifecyclePolicy', {
+      State: 'ENABLED',
+      PolicyDetails: {
+        ResourceTypes: ['INSTANCE'],
+        TargetTags: [{ Key: 'poof:snapshots', Value: 'hourly' }],
+        Schedules: [Match.objectLike({ CreateRule: { Interval: 1, IntervalUnit: 'HOURS' }, RetainRule: { Count: 48 } })],
+      },
+    });
+    t.hasResourceProperties('AWS::IAM::Role', {
+      RoleName: 'poof-snapshots-dev',
+      AssumeRolePolicyDocument: {
+        Statement: [Match.objectLike({ Principal: { Service: 'dlm.amazonaws.com' }, Condition: { StringEquals: { 'aws:SourceAccount': '111111111111' } } })],
+      },
+    });
+    t.hasResourceProperties('AWS::CloudWatch::Alarm', { AlarmName: 'poof-dev-snapshot-failed', MetricName: 'SnapshotsCreateFailed', Namespace: 'AWS/EBS' });
+    t.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'poof-dev-snapshots-stalled',
+      MetricName: 'SnapshotsCreateCompleted',
+      TreatMissingData: 'breaching',
+    });
+  });
+});
+
+describe('PoofCoreStack without a host', () => {
+  it('creates no snapshot policy', () => {
+    const t = Template.fromStack(new PoofCoreStack(new App(), 'NoHost', { stage: 'dev', env: { account: '111111111111', region: 'eu-north-1' } }));
+    t.resourceCountIs('AWS::DLM::LifecyclePolicy', 0);
+  });
 });

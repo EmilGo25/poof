@@ -1,4 +1,5 @@
-import { CfnOutput, Duration, Fn, RemovalPolicy, Stack } from 'aws-cdk-lib';
+import { CfnOutput, Duration, Fn, RemovalPolicy, Stack, Tags } from 'aws-cdk-lib';
+import { SNAPSHOT_TAG } from '../../projects/lib/names.js';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
@@ -194,6 +195,7 @@ UNIT`,
       // the EC2 API: changing DeleteOnTermination here shows as a possible instance replacement.
       disableApiTermination: true,
     });
+    Tags.of(this.instance).add(SNAPSHOT_TAG.key, SNAPSHOT_TAG.value);
     // Containers sit one network hop behind the host, so IMDSv2 needs a hop limit of 2 for the
     // API container to get the instance role's credentials.
     (this.instance.node.defaultChild as ec2.CfnInstance).addPropertyOverride('MetadataOptions', {
