@@ -58,7 +58,77 @@ export interface Project {
   bootstrapState: "pending" | "open" | "merged";
   hasManifest: boolean;
   manifestErrors: string[];
+  publish: { state: PublishState; qaUrl: string | null; prodUrl: string | null };
   environments: ProjectEnv[];
+}
+
+// ---- Publish (D37) ----
+
+export type PublishState = "unpublished" | "publishing" | "published";
+
+export type PublishRunState =
+  | "running"
+  | "awaiting_approval"
+  | "awaiting_promotion"
+  | "waiting"
+  | "live"
+  | "failed"
+  | "rejected";
+
+export type StageStatus = "pending" | "running" | "waiting" | "passed" | "failed" | "skipped";
+
+export interface PublishStage {
+  key: string;
+  label: string;
+  type: "agent" | "gate" | "job" | "check";
+  position: number;
+  status: StageStatus;
+  detail: string | null;
+  output: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+}
+
+export interface PublishRun {
+  id: string;
+  kind: "publish" | "release" | "rollback";
+  state: PublishRunState;
+  prompt: string;
+  prUrl: string | null;
+  error: string | null;
+  createdAt: string;
+  spec: Record<string, unknown> | null;
+  sha: string | null;
+  tag: string | null;
+  stages: PublishStage[];
+}
+
+export interface Release {
+  id: string;
+  env: "qa" | "prod";
+  imageTag: string;
+  sha: string;
+  runId: string | null;
+  status: "live" | "superseded" | "failed";
+  createdAt: string;
+}
+
+export interface PublishOverview {
+  enabled: boolean;
+  access: { installed: boolean; grantUrl: string | null };
+  project: {
+    slug: string;
+    name: string;
+    repoPath: string;
+    publishState: PublishState;
+    qaUrl: string | null;
+    prodUrl: string | null;
+    releasedSha: string | null;
+    deploySpec: Record<string, unknown> | null;
+  };
+  secrets: Array<{ name: string; set: boolean; setAt: string | null }>;
+  releases: Release[];
+  runs: PublishRun[];
 }
 
 export interface AvailableRepo {

@@ -339,6 +339,7 @@ deploy:
 * **Live status:** the QA and prod addresses, the release each one runs (commit and time), the site check's latest result, and the project's alarms.
 * **History:** past publish and release runs with their outcome, and **Roll back** to any earlier successful release.
 * The home page tile shows a small status badge (live, deploying, failed, not published) that opens this page.
+* **As built in v1 (`apps/shell/src/app/projects/[slug]/publish`):** the page reads `GET /projects/:slug/publish` and refreshes on the active run's `status` events (plus a 10-second poll). Stage details show the stage's stored output (CodeBuild log tail, cdk output, release output) rather than a live log stream. Not yet built: per-test e2e results, commits since prod on the promote panel, and the project's alarms in live status. The tile badge shows not published, deploying or live.
 
 **Human-in-the-loop waits.** The orchestrator keeps run state in Postgres, and the owner's approval resumes the run, exactly like PR approval today. No LangGraph, which stays in the chat (§5). The upgrade path, once Poof runs more than one API instance, is Lambda Durable Functions: a durable execution waits for a callback (up to a year, with no compute cost while waiting), and Poof's approval endpoint sends that callback. Step Functions (`.waitForTaskToken`) is the alternative if the flow becomes mostly AWS service calls.
 

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { PublishBadge } from "@/components/publish-badge";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Sparkles } from "lucide-react";
@@ -62,6 +63,9 @@ function Factory({ slug }: { slug: string }) {
           {project.icon} {project.name}
         </h1>
         <p className="font-mono text-sm text-muted-foreground">{project.repo.path}</p>
+        <div className="mt-2">
+          <PublishBadge slug={project.slug} state={project.publish.state} />
+        </div>
       </div>
 
       <Card>

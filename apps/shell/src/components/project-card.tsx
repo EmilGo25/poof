@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { ExternalLink, FileWarning, Sparkles } from "lucide-react";
+import { PublishBadge } from "@/components/publish-badge";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
@@ -33,6 +34,7 @@ export function ProjectCard({ project }: { project: Project }) {
       <CardContent className="flex flex-1 flex-wrap items-center gap-3">
         {prod && <EnvStatus env={prod} />}
         {qa && <EnvStatus env={qa} />}
+        <PublishBadge slug={project.slug} state={project.publish.state} />
         {project.bootstrapState === "pending" && (
           <Badge variant="outline" title="The bootstrap run (poof.yaml, tests, widget) hasn't run yet">
             needs bootstrap

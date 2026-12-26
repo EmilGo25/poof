@@ -71,6 +71,8 @@ let installed = false;
 let head = SHA1;
 const fakeGitHub = {
   isInstalled: vi.fn(async () => installed),
+  listInstallations: vi.fn(async () => []),
+  grantUrl: vi.fn(async () => 'https://github.com/apps/poof-owner/installations/new'),
   installUrl: vi.fn(
     async () => 'https://github.com/apps/poof-owner/installations/new',
   ),
@@ -247,6 +249,10 @@ describe('Publish (e2e)', () => {
       status: 'waiting',
     });
     expect(r.stages[0].detail).toContain('installations/new');
+    // The page offers "Install on this repo", and shows stages without AWS job ids.
+    const ov = await overview();
+    expect(ov.access).toEqual({ installed: false, grantUrl: 'https://github.com/apps/poof-owner/installations/new' });
+    expect(ov.runs[0].stages[0]).not.toHaveProperty('external');
     await http()
       .post('/projects/shop/publish')
       .set('Cookie', cookie)
@@ -256,6 +262,7 @@ describe('Publish (e2e)', () => {
     // The factory agent opens the proposal PR; the diff is computed; the run waits for approval.
     r = await waitFor(latest, (x) => x.state === 'awaiting_approval');
     expect(r.state).toBe('awaiting_approval');
+    expect(r.spec).toBeTruthy(); // the approval panel shows the proposed spec
     expect(invocations[0]).toMatchObject({
       phase: 'implement',
       branch: `poof/publish-${run.id.slice(0, 8)}`,

@@ -39,6 +39,7 @@ export class ProjectsService {
         bootstrapState: p.bootstrapState,
         hasManifest: p.manifest !== null,
         manifestErrors: p.manifestErrors,
+        publish: { state: p.publishState, qaUrl: p.qaUrl, prodUrl: p.prodUrl },
         environments: await Promise.all(
           p.environments.map(async (e) => ({
             name: e.name,
