@@ -329,3 +329,18 @@ Implementation decisions made while building phase 0:
   - the rollout command exits with `systemctl restart`'s status;
   - `/api/health` reports the commit the API was built from, and `scripts/deploy-host.sh` waits until it matches the deployed commit.
 - While the disk was full, SSM commands on the host failed with status `AccessDenied` and no output.
+
+### Publish v1, step 4: Publish page (2026-12-26)
+- `/projects/<slug>/publish` in the shell:
+  - the active run's pipeline, where each stage shows its status, detail, start time and duration, and expands to show its output;
+  - approval panel: PR link, proposed spec, cdk diff, Approve and Reject;
+  - promote panel: QA address, QA check, image, Promote to prod;
+  - write-only secrets panel;
+  - QA and prod addresses with the release each one runs;
+  - history with Roll back to an earlier release;
+  - Retry for a failed stage.
+- Live updates come from the run's existing SSE stream (`status` events), with a 10-second poll as a fallback.
+- The home tile and the project page show a publish badge (not published, deploying, live) that opens the page. When the Poof GitHub App can't reach the repo, the page shows Install on this repo.
+- API: the overview now also returns repo access, each run's proposed spec, commit and image tag, and stages without their AWS job ids. The project list includes the publish state.
+- Checked in the browser against seeded local data (an approval gate, then a promote gate), then removed the seed.
+- Deferred: per-test e2e results, commits since prod, and project alarms on the page.

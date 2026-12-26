@@ -1,0 +1,549 @@
+"use client";
+
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Circle,
+  CircleDashed,
+  CircleSlash,
+  ExternalLink,
+  GitPullRequest,
+  Hand,
+  KeyRound,
+  Loader2,
+  RotateCcw,
+  Rocket,
+  XCircle,
+} from "lucide-react";
+import { GatedPage } from "@/components/gated-page";
+import { PublishBadge } from "@/components/publish-badge";
+import { Badge } from "@/components/ui/badge";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  api,
+  API_ORIGIN,
+  type PublishOverview,
+  type PublishRun,
+  type PublishRunState,
+  type PublishStage,
+  type Release,
+} from "@/lib/api";
+
+const ACTIVE: PublishRunState[] = ["running", "awaiting_approval", "awaiting_promotion", "waiting"];
+const isActive = (r: PublishRun) => ACTIVE.includes(r.state);
+
+const RUN_KIND = { publish: "Publish", release: "Release", rollback: "Rollback" } as const;
+
+const RUN_STATE: Record<PublishRunState, { label: string; className: string }> = {
+  running: { label: "Running", className: "bg-sky-500/15 text-sky-700 dark:text-sky-300" },
+  waiting: { label: "Waiting for you", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" },
+  awaiting_approval: { label: "Awaiting approval", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" },
+  awaiting_promotion: { label: "Ready to promote", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" },
+  live: { label: "Live", className: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" },
+  failed: { label: "Failed", className: "bg-destructive/10 text-destructive" },
+  rejected: { label: "Rejected", className: "bg-muted text-muted-foreground" },
+};
+
+function RunBadge({ state }: { state: PublishRunState }) {
+  const s = RUN_STATE[state];
+  return <Badge className={`border-transparent ${s.className}`}>{s.label}</Badge>;
+}
+
+const when = (ts: string) =>
+  new Date(ts).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
+function duration(s: PublishStage, now: number): string | null {
+  if (!s.startedAt) return null;
+  const ms = (s.endedAt ? Date.parse(s.endedAt) : now) - Date.parse(s.startedAt);
+  const sec = Math.max(0, Math.round(ms / 1000));
+  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`;
+}
+
+function StageIcon({ status }: { status: PublishStage["status"] }) {
+  switch (status) {
+    case "passed":
+      return <CheckCircle2 className="size-4 text-emerald-600" />;
+    case "failed":
+      return <XCircle className="size-4 text-destructive" />;
+    case "running":
+      return <Loader2 className="size-4 animate-spin text-sky-600" />;
+    case "waiting":
+      return <Hand className="size-4 text-amber-600" />;
+    case "skipped":
+      return <CircleSlash className="size-4 text-muted-foreground" />;
+    default:
+      return <CircleDashed className="size-4 text-muted-foreground/60" />;
+  }
+}
+
+/** The stages in order; a stage with output expands to show it (CodeBuild log, cdk output, release output). */
+function Pipeline({ run, now }: { run: PublishRun; now: number }) {
+  return (
+    <ol className="divide-y rounded-lg border">
+      {run.stages.map((s) => {
+        const meta = (
+          <span className="ml-auto flex shrink-0 items-center gap-3 text-xs text-muted-foreground tabular-nums">
+            {s.startedAt && <span>{new Date(s.startedAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</span>}
+            {duration(s, now) && <span>{duration(s, now)}</span>}
+          </span>
+        );
+        const head = (
+          <div className="flex min-w-0 items-center gap-3">
+            <StageIcon status={s.status} />
+            <span className={`font-medium ${s.status === "pending" || s.status === "skipped" ? "text-muted-foreground" : ""}`}>
+              {s.label}
+            </span>
+            {s.detail && <span className="truncate text-sm text-muted-foreground">{s.detail}</span>}
+            {meta}
+          </div>
+        );
+        return (
+          <li key={s.key} className="px-4 py-2.5">
+            {s.output ? (
+              <details open={s.status === "failed"}>
+                <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden">{head}</summary>
+                <pre className="mt-2 max-h-96 overflow-auto rounded-lg bg-muted p-3 text-xs whitespace-pre-wrap">{s.output}</pre>
+              </details>
+            ) : (
+              head
+            )}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function ApprovalPanel({ run, onDecide, busy }: { run: PublishRun; onDecide: (d: "approve" | "reject") => void; busy: boolean }) {
+  const diff = run.stages.find((s) => s.key === "preview")?.output;
+  return (
+    <Card className="border-amber-500/40">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Hand className="size-4 text-amber-600" /> Review and approve
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4 text-sm">
+        <p className="text-muted-foreground">
+          Approving merges the proposal and creates or updates the project&apos;s AWS stack exactly as the diff below shows.
+          Rejecting closes the PR.
+        </p>
+        {run.prUrl && (
+          <a href={run.prUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 font-medium underline underline-offset-4">
+            <GitPullRequest className="size-4" /> Open the proposal PR <ExternalLink className="size-3.5" />
+          </a>
+        )}
+        {run.spec && (
+          <div>
+            <h3 className="mb-1 font-medium">Deploy spec</h3>
+            <pre className="max-h-72 overflow-auto rounded-lg bg-muted p-3 text-xs">{JSON.stringify(run.spec, null, 2)}</pre>
+          </div>
+        )}
+        <div>
+          <h3 className="mb-1 font-medium">AWS changes (cdk diff)</h3>
+          <pre className="max-h-96 overflow-auto rounded-lg bg-muted p-3 text-xs whitespace-pre-wrap">
+            {diff || "No diff: nothing changes in AWS."}
+          </pre>
+        </div>
+        <div className="flex gap-2">
+          <Button disabled={busy} onClick={() => onDecide("approve")}>
+            Approve
+          </Button>
+          <Button variant="outline" disabled={busy} onClick={() => onDecide("reject")}>
+            Reject
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function PromotePanel({
+  run,
+  qaUrl,
+  onDecide,
+  busy,
+}: {
+  run: PublishRun;
+  qaUrl: string | null;
+  onDecide: (d: "approve" | "reject") => void;
+  busy: boolean;
+}) {
+  const test = run.stages.find((s) => s.key === "test_qa");
+  return (
+    <Card className="border-amber-500/40">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Rocket className="size-4 text-amber-600" /> QA is live: promote to prod?
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        {qaUrl && (
+          <a href={qaUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 font-medium underline underline-offset-4">
+            Try QA <ExternalLink className="size-3.5" />
+          </a>
+        )}
+        {test?.detail && (
+          <p className="flex items-center gap-2 text-muted-foreground">
+            <StageIcon status={test.status} /> QA check: {test.detail}
+          </p>
+        )}
+        {run.tag && <p className="text-muted-foreground">Image {run.tag}</p>}
+        <div className="flex gap-2">
+          <Button disabled={busy} onClick={() => onDecide("approve")}>
+            Promote to prod
+          </Button>
+          <Button variant="outline" disabled={busy} onClick={() => onDecide("reject")}>
+            Don&apos;t promote
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Write-only: values go to the API (then Secrets Manager) and are never shown again. */
+function SecretsCard({ slug, secrets, onSaved }: { slug: string; secrets: PublishOverview["secrets"]; onSaved: () => void }) {
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(name: string) {
+    setBusy(name);
+    setError(null);
+    try {
+      await api(`/projects/${slug}/secrets/${name}`, { method: "PUT", body: JSON.stringify({ value: values[name] }) });
+      setValues((v) => ({ ...v, [name]: "" }));
+      onSaved();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <KeyRound className="size-4" /> Secrets
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <p className="text-muted-foreground">Stored in AWS Secrets Manager. Poof never shows a value again; setting one replaces it.</p>
+        {error && <p className="rounded-md bg-destructive/10 px-3 py-2 text-destructive">{error}</p>}
+        <ul className="space-y-2">
+          {secrets.map((s) => (
+            <li key={s.name} className="flex flex-wrap items-center gap-2">
+              <span className="w-48 truncate font-mono text-xs">{s.name}</span>
+              {s.set ? (
+                <Badge variant="secondary">
+                  <CheckCircle2 /> set {s.setAt && when(s.setAt)}
+                </Badge>
+              ) : (
+                <Badge variant="outline">
+                  <Circle /> missing
+                </Badge>
+              )}
+              <input
+                type="password"
+                autoComplete="off"
+                value={values[s.name] ?? ""}
+                onChange={(e) => setValues((v) => ({ ...v, [s.name]: e.target.value }))}
+                placeholder={s.set ? "Replace value" : "Value"}
+                className="min-w-40 flex-1 rounded-md border bg-transparent px-2 py-1 text-sm outline-none focus:ring-2 focus:ring-ring/50"
+              />
+              <Button size="sm" variant="outline" disabled={!values[s.name] || busy !== null} onClick={() => save(s.name)}>
+                {busy === s.name ? "Saving…" : "Save"}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      </CardContent>
+    </Card>
+  );
+}
+
+function LiveStatus({ overview }: { overview: PublishOverview }) {
+  const { project, releases } = overview;
+  const live = (env: "qa" | "prod") => releases.find((r) => r.env === env && r.status === "live");
+  const rows: Array<{ env: "qa" | "prod"; url: string | null; release?: Release }> = [
+    { env: "prod", url: project.prodUrl, release: live("prod") },
+    { env: "qa", url: project.qaUrl, release: live("qa") },
+  ];
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Environments</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <ul className="divide-y text-sm">
+          {rows.map(({ env, url, release }) => (
+            <li key={env} className="flex flex-wrap items-center gap-3 py-2">
+              <span className="w-10 font-medium uppercase">{env}</span>
+              {url ? (
+                <a href={url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 truncate underline underline-offset-4">
+                  {url.replace(/^https?:\/\//, "")} <ExternalLink className="size-3.5" />
+                </a>
+              ) : (
+                <span className="text-muted-foreground">no address yet</span>
+              )}
+              <span className="ml-auto text-xs text-muted-foreground">
+                {release ? (
+                  <>
+                    <span className="font-mono">{release.sha.slice(0, 7)}</span> · {when(release.createdAt)}
+                  </>
+                ) : (
+                  "nothing released"
+                )}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </CardContent>
+    </Card>
+  );
+}
+
+function History({
+  overview,
+  current,
+  onRollback,
+  busy,
+  now,
+}: {
+  overview: PublishOverview;
+  current: PublishRun | undefined;
+  now: number;
+  onRollback: (r: Release) => void;
+  busy: boolean;
+}) {
+  const past = overview.runs.filter((r) => r.id !== current?.id);
+  const canRollBack = !overview.runs.some(isActive);
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>History</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-5 text-sm">
+        {overview.releases.length > 0 && (
+          <div>
+            <h3 className="mb-1 font-medium">Releases</h3>
+            <ul className="divide-y rounded-lg border">
+              {overview.releases.map((r) => (
+                <li key={r.id} className="flex items-center gap-3 px-3 py-2">
+                  <span className="w-10 text-xs font-medium uppercase">{r.env}</span>
+                  <span className="font-mono text-xs">{r.sha.slice(0, 7)}</span>
+                  <span className="text-xs text-muted-foreground">{when(r.createdAt)}</span>
+                  <span className="ml-auto flex items-center gap-2">
+                    {r.status === "live" ? (
+                      <Badge className="border-transparent bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">live</Badge>
+                    ) : r.status === "failed" ? (
+                      <Badge variant="destructive">failed</Badge>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy || !canRollBack || !overview.enabled}
+                        title={canRollBack ? `Release ${r.imageTag} to ${r.env} again` : "Wait for the current run to finish"}
+                        onClick={() => onRollback(r)}
+                      >
+                        <RotateCcw /> Roll back
+                      </Button>
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <div>
+          <h3 className="mb-1 font-medium">Runs</h3>
+          {past.length === 0 ? (
+            <p className="text-muted-foreground">No earlier runs.</p>
+          ) : (
+            <ul className="divide-y rounded-lg border">
+              {past.map((r) => (
+                <li key={r.id}>
+                  <details>
+                    <summary className="flex cursor-pointer list-none items-center gap-3 px-3 py-2 [&::-webkit-details-marker]:hidden">
+                      <span className="font-medium">{RUN_KIND[r.kind]}</span>
+                      <RunBadge state={r.state} />
+                      <span className="truncate text-xs text-muted-foreground">{r.prompt}</span>
+                      <span className="ml-auto shrink-0 text-xs text-muted-foreground">{when(r.createdAt)}</span>
+                    </summary>
+                    <div className="px-3 pb-3">
+                      <Pipeline run={r} now={now} />
+                    </div>
+                  </details>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function Publish({ slug }: { slug: string }) {
+  const [overview, setOverview] = useState<PublishOverview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  const load = useCallback(() => api<PublishOverview>(`/projects/${slug}/publish`).then(setOverview), [slug]);
+
+  useEffect(() => {
+    load().catch((e: Error) => setError(e.message));
+  }, [load]);
+
+  const current = overview?.runs.find(isActive) ?? overview?.runs[0];
+  const activeId = current && isActive(current) ? current.id : null;
+
+  // Live updates: the run's event stream says when a stage changes; a slow poll covers anything missed.
+  useEffect(() => {
+    if (!activeId) return;
+    const source = new EventSource(`${API_ORIGIN}/runs/${activeId}/stream`, { withCredentials: true });
+    const refresh = () => load().catch(() => undefined);
+    source.addEventListener("status", refresh);
+    source.addEventListener("error", refresh);
+    const poll = setInterval(refresh, 10_000);
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => {
+      source.close();
+      clearInterval(poll);
+      clearInterval(tick);
+    };
+  }, [activeId, load]);
+
+  async function act(fn: () => Promise<unknown>) {
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+      await load().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!overview)
+    return <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-8 text-sm text-muted-foreground">{error ?? "Loading…"}</main>;
+
+  const { project, access } = overview;
+  const waitingAt = current?.stages.find((s) => s.status === "waiting")?.key;
+  const canStart = overview.enabled && project.publishState === "unpublished" && !activeId;
+  const decide = (d: "approve" | "reject") => current && act(() => api(`/publish-runs/${current.id}/${d}`, { method: "POST" }));
+
+  return (
+    <main className="mx-auto w-full max-w-3xl flex-1 space-y-6 px-4 py-8 sm:px-6">
+      <Link href={`/projects/${slug}`} className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+        <ArrowLeft className="size-4" /> {project.name}
+      </Link>
+
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight">
+            Publish <PublishBadge slug={slug} state={project.publishState} />
+          </h1>
+          <p className="font-mono text-sm text-muted-foreground">{project.repoPath}</p>
+        </div>
+        {canStart && (
+          <Button disabled={busy} onClick={() => act(() => api(`/projects/${slug}/publish`, { method: "POST" }))}>
+            <Rocket /> Publish to AWS
+          </Button>
+        )}
+      </div>
+
+      {!overview.enabled && (
+        <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+          Publishing is off on this Poof: the projects platform isn&apos;t deployed here.
+        </p>
+      )}
+
+      {!access.installed && access.grantUrl && (
+        <Card className="border-amber-500/40">
+          <CardContent className="flex flex-wrap items-center gap-3 pt-6 text-sm">
+            <Hand className="size-4 text-amber-600" />
+            <span>The Poof GitHub App can&apos;t reach {project.repoPath} yet.</span>
+            <a href={access.grantUrl} target="_blank" rel="noopener" className={buttonVariants({ size: "sm", variant: "outline" })}>
+              Install on this repo <ExternalLink />
+            </a>
+          </CardContent>
+        </Card>
+      )}
+
+      {error && <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
+
+      {current?.state === "awaiting_approval" && (
+        <ApprovalPanel run={current} onDecide={decide} busy={busy || !overview.enabled} />
+      )}
+      {current?.state === "awaiting_promotion" && (
+        <PromotePanel run={current} qaUrl={project.qaUrl} onDecide={decide} busy={busy || !overview.enabled} />
+      )}
+
+      {current && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex flex-wrap items-center gap-2">
+              {RUN_KIND[current.kind]} <RunBadge state={current.state} />
+              <span className="text-sm font-normal text-muted-foreground">{when(current.createdAt)}</span>
+              {current.prUrl && (
+                <a href={current.prUrl} target="_blank" rel="noreferrer" className="ml-auto inline-flex items-center gap-1 text-sm font-normal underline underline-offset-4">
+                  <GitPullRequest className="size-3.5" /> PR
+                </a>
+              )}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <Pipeline run={current} now={now} />
+            {current.state === "failed" && (
+              <Button variant="outline" size="sm" disabled={busy || !overview.enabled} onClick={() => act(() => api(`/publish-runs/${current.id}/retry`, { method: "POST" }))}>
+                <RotateCcw /> Retry the failed stage
+              </Button>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {!current && overview.enabled && (
+        <p className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
+          Not published yet. Publish asks the factory to make the repo deployable, shows you the AWS changes to approve, then
+          releases to QA and, once you promote it, to prod.
+        </p>
+      )}
+
+      {(overview.secrets.length > 0 || waitingAt === "secrets") && (
+        <SecretsCard slug={slug} secrets={overview.secrets} onSaved={() => load().catch(() => undefined)} />
+      )}
+
+      {project.publishState !== "unpublished" && <LiveStatus overview={overview} />}
+
+      {(overview.runs.length > 1 || overview.releases.length > 0) && (
+        <History
+          overview={overview}
+          current={current}
+          busy={busy}
+          now={now}
+          onRollback={(r) => {
+            if (window.confirm(`Release ${r.sha.slice(0, 7)} to ${r.env} again?`))
+              void act(() => api(`/projects/${slug}/rollback`, { method: "POST", body: JSON.stringify({ env: r.env, releaseId: r.id }) }));
+          }}
+        />
+      )}
+    </main>
+  );
+}
+
+export function PublishPage() {
+  const { slug } = useParams<{ slug: string }>();
+  return <GatedPage>{() => <Publish slug={slug} />}</GatedPage>;
+}

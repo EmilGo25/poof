@@ -151,8 +151,15 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         include: { stages: { orderBy: { position: 'asc' } }, approvals: true },
       }),
     ]);
+    // "Install on this repo" when the Poof GitHub App can't reach it (the Repo access stage waits on this too).
+    const installed = await this.github.isInstalled(project.repoPath).catch(() => false);
+    const owner = project.repoPath.split('/')[0];
     return {
       enabled: this.config.publishEnabled,
+      access: {
+        installed,
+        grantUrl: installed ? null : await this.github.grantUrl(owner, await this.github.listInstallations()),
+      },
       project: {
         slug: project.slug,
         name: project.name,
@@ -177,8 +184,18 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         prUrl: r.prUrl,
         error: r.error,
         createdAt: r.createdAt,
+        // What the run proposes or ships; never the AWS job ids kept in stage.external.
+        spec: (r.data as RunData | null)?.spec ?? null,
+        sha: (r.data as RunData | null)?.sha ?? null,
+        tag: (r.data as RunData | null)?.tag ?? null,
         stages: r.stages.map((s) => ({
-          ...s,
+          key: s.key,
+          position: s.position,
+          status: s.status,
+          detail: s.detail,
+          output: s.output,
+          startedAt: s.startedAt,
+          endedAt: s.endedAt,
           label: STAGES[s.key as StageKey]?.label ?? s.key,
           type: STAGES[s.key as StageKey]?.kind,
         })),
