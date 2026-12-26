@@ -88,7 +88,7 @@ done
 echo "› rolling out release $RELEASE"
 CMD="$(aws ssm send-command --instance-ids "$INSTANCE" --document-name AWS-RunShellScript \
   --comment "poof release $RELEASE" \
-  --parameters 'commands=["cloud-init status --wait >/dev/null || true","systemctl restart poof.service","journalctl -u poof.service -n 25 --no-pager"]' \
+  --parameters 'commands=["cloud-init status --wait >/dev/null || true","systemctl restart poof.service; rc=$?; journalctl -u poof.service -n 25 --no-pager; exit $rc"]' \
   --timeout-seconds 900 --query Command.CommandId --output text)"
 for i in $(seq 1 90); do
   STATUS="$(aws ssm get-command-invocation --command-id "$CMD" --instance-id "$INSTANCE" --query Status --output text 2>/dev/null || echo Pending)"
@@ -99,10 +99,13 @@ aws ssm get-command-invocation --command-id "$CMD" --instance-id "$INSTANCE" \
   --query '[StandardOutputContent,StandardErrorContent]' --output text | tail -30
 [ "$STATUS" = "Success" ] || { echo "release $RELEASE failed on the host ($STATUS)"; exit 1; }
 
-echo "› checking https://$DOMAIN"
+# Healthy is not enough: the old containers keep answering if the new release didn't start.
+COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
+echo "› checking https://$DOMAIN runs $RELEASE"
 for i in $(seq 1 30); do
-  curl -fsS "https://$DOMAIN/api/health" >/dev/null 2>&1 && { echo "✓ Poof $RELEASE is live at https://$DOMAIN"; exit 0; }
+  LIVE="$(curl -fsS "https://$DOMAIN/api/health" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin).get("commit") or "")' 2>/dev/null || true)"
+  [ "$LIVE" = "$COMMIT" ] && { echo "✓ Poof $RELEASE is live at https://$DOMAIN"; exit 0; }
   sleep 10
 done
-echo "host is up but https://$DOMAIN/api/health doesn't answer yet (CloudFront can take a few minutes on first deploy)"
+echo "https://$DOMAIN/api/health doesn't report commit ${COMMIT:0:7} (it reports '${LIVE:0:7}'): the new release isn't serving"
 exit 1

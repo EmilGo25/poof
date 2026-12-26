@@ -30,10 +30,13 @@ WantedBy=timers.target
 UNIT
 systemctl daemon-reload
 systemctl enable --now poof-heal.timer
+# Make room first: drop every image no container uses. The running release stays (its containers
+# use it) until the new one replaces it; older releases can be pulled again from ECR for a rollback.
+docker image prune -af >/dev/null || true
 aws ecr get-login-password | docker login --username AWS --password-stdin "${REGISTRY%%/*}" >/dev/null
 API_IMAGE="$REGISTRY/poof-api-$STAGE:$RELEASE"
 SHELL_IMAGE="$REGISTRY/poof-shell-$STAGE:$RELEASE"
 docker pull -q "$API_IMAGE" && docker pull -q "$SHELL_IMAGE"
 API_IMAGE="$API_IMAGE" SHELL_IMAGE="$SHELL_IMAGE" "$HERE/poof-up.sh"
-docker image prune -af --filter "until=168h" >/dev/null || true
+docker image prune -af >/dev/null || true   # the release just replaced
 echo "[deploy] release $RELEASE is live"
