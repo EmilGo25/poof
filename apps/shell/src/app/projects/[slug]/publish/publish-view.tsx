@@ -468,12 +468,16 @@ function History({
                 <li key={r.id} className="flex items-center gap-3 px-3 py-2">
                   <span className="w-10 text-xs font-medium uppercase">{r.env}</span>
                   <span className="font-mono text-xs">{r.sha.slice(0, 7)}</span>
-                  <span className="text-xs text-muted-foreground">{when(r.createdAt)}</span>
+                  <span className="text-xs text-muted-foreground">
+                    {when(r.createdAt)} · {r.runtime === "lambda" ? "Lambda" : "EC2"}
+                  </span>
                   <span className="ml-auto flex items-center gap-2">
                     {r.status === "live" ? (
                       <Badge className="border-transparent bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">live</Badge>
                     ) : r.status === "failed" ? (
                       <Badge variant="destructive">failed</Badge>
+                    ) : overview.releases.some((l) => l.env === r.env && l.status === "live" && l.runtime !== r.runtime) ? (
+                      <span className="text-xs text-muted-foreground">Built for {r.runtime === "lambda" ? "Lambda" : "EC2"}</span>
                     ) : (
                       <Button
                         size="sm"

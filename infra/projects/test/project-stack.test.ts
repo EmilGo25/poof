@@ -4,12 +4,12 @@ import { deploySchema } from '@poof/manifest';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { QA_SECRET_UNSET } from '../lib/names.js';
-import { ProjectStack } from '../lib/project-stack.js';
+import { ProjectStack, type ProjectStackProps } from '../lib/project-stack.js';
 
 const env = { account: '111111111111', region: 'eu-north-1' };
-const synth = (spec: unknown, project = 'form-filler') =>
+const synth = (spec: unknown, project = 'form-filler', serving?: ProjectStackProps['serving']) =>
   Template.fromStack(
-    new ProjectStack(new App(), 'Test', { stage: 'dev', project, spec: deploySchema.parse(spec), env }),
+    new ProjectStack(new App(), 'Test', { stage: 'dev', project, spec: deploySchema.parse(spec), serving, env }),
   );
 
 const webOnly = { services: [{ name: 'web', port: 3000, health: '/api/health', secrets: ['ANTHROPIC_API_KEY'] }] };
@@ -123,6 +123,131 @@ describe('ProjectStack: web + Postgres', () => {
       Name: '/poof-projects/dev/notes/spec',
       Value: Match.stringLikeRegexp('"migrate":"npx prisma migrate deploy".*"postgres":\\{"version":17\\}'),
     });
+  });
+});
+
+describe('ProjectStack: on Lambda (D43)', () => {
+  const onLambda = { ...webOnly, runtime: 'lambda' };
+  const t = synth(onLambda);
+  const json = t.toJSON();
+  const byType = (tpl: Template, type: string) => Object.values(tpl.findResources(type)) as any[];
+
+  it('has a function per environment and nothing on the host', () => {
+    t.resourceCountIs('AWS::ECR::Repository', 0);
+    expect(byType(t, 'AWS::Lambda::WebFunction').map((r) => r.Properties.FunctionName)).toEqual([
+      'poof-proj-dev-form-filler-qa',
+      'poof-proj-dev-form-filler-prod',
+    ]);
+    expect(JSON.stringify(json)).not.toMatch(/origin-secret|origin-domain/);
+  });
+
+  it('never changes the endpoints or the placeholder: that would undo the live releases', () => {
+    // CloudFormation writes the weights again on any change to these. If you must change them, every
+    // published app needs a release afterwards.
+    const [live, next] = byType(t, 'AWS::Lambda::WebFunctionEndpoint').map((r) => r.Properties);
+    expect(live).toEqual({
+      FunctionName: 'poof-proj-dev-form-filler-qa',
+      EndpointName: 'live',
+      EndpointType: 'HomeRegion',
+      AuthType: 'IamAuth',
+      RevisionWeights: [{ RevisionId: { 'Fn::GetAtt': ['QaPlaceholder', 'RevisionId'] }, Weight: 100 }],
+      ScalingConfig: { MaxEnvironments: 10 },
+    });
+    expect(next).toEqual({ ...live, EndpointName: 'next' });
+    const changed = synth({ runtime: 'lambda', services: [{ name: 'web', port: 8080, env: { A: 'b' }, secrets: ['OTHER'] }] });
+    for (const type of ['AWS::Lambda::WebFunctionEndpoint', 'AWS::Lambda::WebFunctionRevision']) {
+      expect(byType(changed, type).map((r) => r.Properties)).toEqual(byType(t, type).map((r) => r.Properties));
+    }
+    expect(byType(t, 'AWS::Lambda::WebFunctionRevision')[0].Properties).toEqual({
+      FunctionName: 'poof-proj-dev-form-filler-qa',
+      Description: 'placeholder until the first release',
+      BuildConfig: {
+        CodeConfig: { S3Object: { Bucket: { Ref: expect.stringContaining('codebucket') }, Key: '_poof/placeholder.zip' } },
+        RuntimeConfig: { Runtime: 'nodejs24.x' },
+      },
+      ServiceConfig: {
+        ExecutionRoleArn: { 'Fn::GetAtt': [expect.stringContaining('QaRole'), 'Arn'] },
+        TelemetryConfig: { LoggingConfig: { LogGroup: '/poof-projects/dev/lambda/form-filler-qa' } },
+      },
+    });
+  });
+
+  it("lets only this environment's CloudFront address call the function", () => {
+    t.hasResourceProperties('AWS::Lambda::ResourcePolicy', {
+      PolicyDocument: {
+        Statement: [
+          Match.objectLike({
+            Principal: { Service: 'cloudfront.amazonaws.com' },
+            Action: 'lambda:InvokeWebFunctionEndpoint',
+            Resource: { 'Fn::GetAtt': ['QaEndpointlive', 'EndpointArn'] },
+            Condition: {
+              StringEquals: {
+                'aws:SourceAccount': env.account,
+                'aws:SourceArn': { 'Fn::Join': ['', ['arn:aws:cloudfront::111111111111:distribution/', { Ref: Match.stringLikeRegexp('^QaSite') }]] },
+              },
+            },
+          }),
+        ],
+      },
+    });
+    t.hasResourceProperties('AWS::CloudFront::Distribution', {
+      DistributionConfig: Match.objectLike({
+        Origins: [
+          Match.objectLike({
+            DomainName: { 'Fn::GetAtt': ['QaEndpointlive', 'DomainName'] },
+            OriginAccessControlId: Match.anyValue(),
+            CustomOriginConfig: Match.objectLike({ OriginProtocolPolicy: 'https-only' }),
+          }),
+        ],
+        // AllViewerExceptHostHeader: with the visitor's Host, Lambda answers 404
+        DefaultCacheBehavior: Match.objectLike({
+          OriginRequestPolicyId: 'b689b0a8-53d0-40ab-baf2-68738e2966ac',
+          FunctionAssociations: [Match.objectLike({ EventType: 'viewer-request' })],
+        }),
+      }),
+    });
+  });
+
+  it("gives each environment a bounded role for its own secrets only; prod can't read QA's", () => {
+    const roles = byType(t, 'AWS::IAM::Role');
+    expect(roles.map((r) => r.Properties.RoleName)).toEqual(['poof-proj-dev-form-filler-qa', 'poof-proj-dev-form-filler-prod']);
+    for (const r of roles) expect(JSON.stringify(r.Properties.PermissionsBoundary)).toContain('policy/poof-projects-lambda-boundary-dev');
+    const [qa, prod] = byType(t, 'AWS::IAM::Policy').map((p) =>
+      p.Properties.PolicyDocument.Statement.find((s: any) => s.Action === 'secretsmanager:GetSecretValue'),
+    );
+    const base = 'arn:aws:secretsmanager:eu-north-1:111111111111:secret:poof-projects/dev/form-filler';
+    expect(qa.Resource).toEqual([`${base}/ANTHROPIC_API_KEY-??????`, `${base}/qa/ANTHROPIC_API_KEY-??????`]);
+    expect(prod.Resource).toBe(`${base}/ANTHROPIC_API_KEY-??????`);
+    expect(JSON.stringify(json)).not.toMatch(/"Action":"\*"|"Resource":"\*"/);
+  });
+
+  it('keeps logs for 30 days', () => {
+    expect(byType(t, 'AWS::Logs::LogGroup').map((g) => [g.Properties.LogGroupName, g.Properties.RetentionInDays])).toEqual(
+      ['qa', 'prod'].flatMap((e) => ['', '.local'].map((s) => [`/poof-projects/dev/lambda/form-filler-${e}${s}`, 30])),
+    );
+  });
+
+  it('moves one address at a time, and keeps what the other still needs', () => {
+    const origins = (tpl: Template) =>
+      byType(tpl, 'AWS::CloudFront::Distribution').map((d) =>
+        d.Properties.DistributionConfig.Origins[0].OriginAccessControlId ? 'lambda' : 'ec2',
+      );
+    const start = synth(onLambda, 'form-filler', { qa: 'ec2', prod: 'ec2' });
+    const half = synth(onLambda, 'form-filler', { qa: 'lambda', prod: 'ec2' });
+    expect(origins(start)).toEqual(['ec2', 'ec2']);
+    expect(origins(half)).toEqual(['lambda', 'ec2']);
+    expect(origins(t)).toEqual(['lambda', 'lambda']);
+    for (const x of [start, half]) {
+      x.resourceCountIs('AWS::ECR::Repository', 1);
+      x.resourceCountIs('AWS::Lambda::WebFunction', 2);
+    }
+    // The addresses themselves stay: browsers keep what they saved under them.
+    const ids = (tpl: Template) => Object.keys(tpl.findResources('AWS::CloudFront::Distribution'));
+    expect(ids(t)).toEqual(ids(synth(webOnly)));
+    // And back again.
+    const back = synth(webOnly, 'form-filler', { qa: 'ec2', prod: 'lambda' });
+    expect(origins(back)).toEqual(['ec2', 'lambda']);
+    back.resourceCountIs('AWS::Lambda::WebFunction', 2);
   });
 });
 

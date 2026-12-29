@@ -69,6 +69,7 @@ const fakeWorker = {
   },
 };
 
+let moverYaml = POOF_YAML;
 let installed = false;
 let head = SHA1;
 const fakeGitHub = {
@@ -93,7 +94,7 @@ const fakeGitHub = {
   mergePull: vi.fn(async () => SHA1),
   deleteBranch: vi.fn(async () => undefined),
   closePull: vi.fn(async () => undefined),
-  readFileAt: vi.fn(async () => POOF_YAML),
+  readFileAt: vi.fn(async (repo: string) => (repo === 'owner/mover' ? moverYaml : POOF_YAML)),
   branchSha: vi.fn(async () => head),
   zipball: vi.fn(async () => new Uint8Array([80, 75])),
 };
@@ -139,6 +140,15 @@ const fakeCloud: ProjectsCloud & { putSecret: ReturnType<typeof vi.fn> } = {
     ++jobs.get(id)!.polls >= 2
       ? { status: 'succeeded', stdout: 'released', stderr: '' }
       : { status: 'running', stdout: '', stderr: '' },
+  createRevision: async ({ project, env, tag }) => {
+    hostCalls.push(`revision ${project} ${env}`);
+    return `rev-${tag}-${env}`;
+  },
+  revision: async () => ({ status: 'succeeded', detail: 'Active' }),
+  endpoint: async (_project, env, name, id) => ({ status: endpoints.get(`${env}/${name}`) === id ? 'succeeded' : 'other', detail: '' }),
+  pointEndpoint: async (_project, env, name, id) => void endpoints.set(`${env}/${name}`, id),
+  probeNext: async () => ({ ok: !lambdaBroken, detail: lambdaBroken ? '502 from /api/health' : '200' }),
+  lambdaLog: async () => 'Error: boom',
   recordRelease: async (project, env, tag) =>
     void releases.push({ project, env, tag }),
   putSecret: vi.fn(async () => undefined),
@@ -158,6 +168,8 @@ const fakeCloud: ProjectsCloud & { putSecret: ReturnType<typeof vi.fn> } = {
   remainingSecrets: async () => [],
 };
 const hostCalls: string[] = [];
+const endpoints = new Map<string, string>();
+let lambdaBroken = false;
 
 const fakeSecrets = {
   create: vi.fn(),
@@ -647,6 +659,59 @@ describe('Publish (e2e)', () => {
     expect(card.removable).toEqual({ deployed: false, possible: true, reason: null });
     await http().delete(`/projects/${project.id}`).set('Cookie', cookie).expect(204);
     expect(await prisma.run.count({ where: { projectId: project.id } })).toBe(0);
+  });
+
+  it('moves an app from ec2 to Lambda, one address at a time (D43)', async () => {
+    const project = await prisma.project.create({
+      data: { slug: 'mover', name: 'mover', repoPath: 'owner/mover', defaultBranch: 'main', manifest: { name: 'mover' }, publishState: 'published', releasedSha: SHA1, qaUrl: siteUrl, prodUrl: siteUrl },
+    });
+    const { deploySchema } = await import('@poof/manifest');
+    const oldSpec = deploySchema.parse({ services: [{ name: 'web', port: 3000, health: '/api/health' }] });
+    await prisma.project.update({ where: { id: project.id }, data: { deploySpec: oldSpec } });
+    for (const env of ['qa', 'prod'])
+      await prisma.release.create({ data: { projectId: project.id, env, imageTag: 'old', sha: SHA1, status: 'live' } });
+    const ov = async () => (await http().get('/projects/mover/publish').set('Cookie', cookie).expect(200)).body;
+    const run = async () => (await ov()).runs[0];
+    const applies = () =>
+      [...jobs.values()]
+        .filter((j) => j.kind === 'apply:deploy' && (j.args as { specKey: string }).specKey.startsWith('specs/mover/'))
+        .map((j) => JSON.parse(uploads.get((j.args as { specKey: string }).specKey)!).serving);
+
+    moverYaml = 'deploy: { runtime: lambda, services: [{ name: web, port: 3000, health: /api/health }] }';
+    head = '5'.repeat(40);
+    await app.get(PublishService).watchMerges();
+    let r = await waitFor(run, (x) => x?.state === 'awaiting_approval');
+    expect(r.stages.find((s: { key: string }) => s.key === 'preview').detail).toMatch(/moves to lambda/);
+    await http().post(`/publish-runs/${r.id}/approve`).set('Cookie', cookie).expect(200);
+    r = await waitFor(run, (x) => x.state === 'awaiting_promotion');
+    expect(r.state).toBe('awaiting_promotion');
+    // Applying adds the functions and leaves both addresses; QA's moves once QA runs on Lambda.
+    expect(applies()).toEqual([{ qa: 'ec2', prod: 'ec2' }, { qa: 'lambda', prod: 'ec2' }]);
+    expect([...jobs.values()].filter((j) => j.kind === 'build').at(-1)!.args).toMatchObject({ runtime: 'lambda' });
+
+    await http().post(`/publish-runs/${r.id}/approve`).set('Cookie', cookie).expect(200);
+    r = await waitFor(run, (x) => x.state === 'live');
+    expect(r.state).toBe('live');
+    expect(applies().at(-1)).toEqual({ qa: 'lambda', prod: 'lambda' });
+    expect((await ov()).releases.filter((x: { status: string }) => x.status === 'live').map((x: { runtime: string }) => x.runtime)).toEqual(['lambda', 'lambda']);
+
+    // An image from before can't go back on Lambda.
+    const image = (await ov()).releases.find((x: { env: string; runtime: string }) => x.env === 'prod' && x.runtime === 'ec2');
+    const refused = await http().post('/projects/mover/rollback').set('Cookie', cookie).send({ env: 'prod', releaseId: image.id }).expect(409);
+    expect(refused.body.message).toMatch(/built for ec2/);
+
+    // A broken version never gets traffic, and its log is on the page. No more applies either.
+    const before = endpoints.get('qa/live');
+    lambdaBroken = true;
+    head = '6'.repeat(40);
+    await app.get(PublishService).watchMerges();
+    r = await waitFor(run, (x) => x.state === 'failed');
+    lambdaBroken = false;
+    const failed = r.stages.find((s: { key: string }) => s.key === 'release_qa');
+    expect(failed).toMatchObject({ status: 'failed', output: 'Error: boom', detail: expect.stringMatching(/502.*running version is unchanged/) });
+    expect(endpoints.get('qa/live')).toBe(before);
+    expect(applies()).toHaveLength(3);
+    await prisma.project.delete({ where: { id: project.id } });
   });
 
   it('refuses to unpublish an app with nothing in AWS', async () => {

@@ -4,6 +4,7 @@ import {
 } from '@aws-sdk/client-cloudformation';
 import {
   CloudWatchLogsClient,
+  FilterLogEventsCommand,
   GetLogEventsCommand,
 } from '@aws-sdk/client-cloudwatch-logs';
 import {
@@ -11,7 +12,14 @@ import {
   CodeBuildClient,
   StartBuildCommand,
 } from '@aws-sdk/client-codebuild';
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  CreateWebFunctionRevisionCommand,
+  GetWebFunctionEndpointCommand,
+  GetWebFunctionRevisionCommand,
+  LambdaWebClient,
+  UpdateWebFunctionEndpointCommand,
+} from '@aws-sdk/client-lambda-web';
+import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import {
   DescribeSecretCommand,
   PutSecretValueCommand,
@@ -26,15 +34,24 @@ import {
   SSMClient,
 } from '@aws-sdk/client-ssm';
 import { Inject, Injectable } from '@nestjs/common';
+import { secretNames, type DeployEnv, type DeployRuntime, type DeploySpec } from '@poof/manifest';
 import {
   applyProjectName,
   buildProjectName,
+  LAMBDA_ENDPOINTS,
+  LAMBDA_RUNTIME,
+  lambdaCodeKey,
+  lambdaFunctionName,
+  lambdaLogGroupName,
   platformParamPrefix,
   projectSecretPrefix,
   projectStackName,
   releaseParam,
 } from '@poof/manifest/aws-names';
+import { SignatureV4 } from '@smithy/signature-v4';
+import { createHash, createHmac } from 'node:crypto';
 import { CONFIG, type PoofConfig } from '../config/config.js';
+import type { LambdaCloud, LambdaEndpoint } from './lambda-release.js';
 
 export type JobStatus = 'running' | 'succeeded' | 'failed';
 
@@ -44,7 +61,7 @@ export type JobStatus = 'running' | 'succeeded' | 'failed';
  * poof-projects-control policy on Poof's host role; nothing here can create infrastructure
  * directly: stacks are applied by the apply CodeBuild job through its restricted role.
  */
-export interface ProjectsCloud {
+export interface ProjectsCloud extends LambdaCloud {
   putObject(key: string, body: Uint8Array | string): Promise<void>;
   startApply(
     action: 'diff' | 'deploy' | 'destroy',
@@ -57,6 +74,8 @@ export interface ProjectsCloud {
     dockerfile: string;
     context: string;
     sourceKey: string;
+    /** lambda: a package in the code bucket instead of an image in ECR (D43). */
+    runtime: DeployRuntime;
   }): Promise<string>;
   job(id: string): Promise<JobStatus>;
   /** The job's log (last ~1 MB), for the Publish page. */
@@ -94,6 +113,7 @@ export class AwsProjectsCloud implements ProjectsCloud {
   private readonly ssm: SSMClient;
   private readonly cfn: CloudFormationClient;
   private readonly secrets: SecretsManagerClient;
+  private readonly lambda: LambdaWebClient;
   private readonly params = new Map<string, string>();
 
   constructor(@Inject(CONFIG) config: PoofConfig) {
@@ -106,6 +126,7 @@ export class AwsProjectsCloud implements ProjectsCloud {
     this.ssm = new SSMClient(c);
     this.cfn = new CloudFormationClient(c);
     this.secrets = new SecretsManagerClient(c);
+    this.lambda = new LambdaWebClient(c);
   }
 
   /** A projects platform parameter (bucket names, host id); cached, they don't change. */
@@ -160,6 +181,8 @@ export class AwsProjectsCloud implements ProjectsCloud {
     dockerfile: string;
     context: string;
     sourceKey: string;
+    /** lambda: a package in the code bucket instead of an image in ECR (D43). */
+    runtime: DeployRuntime;
   }): Promise<string> {
     const r = await this.codebuild.send(
       new StartBuildCommand({
@@ -171,6 +194,7 @@ export class AwsProjectsCloud implements ProjectsCloud {
           { name: 'TAG', value: o.tag, type: 'PLAINTEXT' },
           { name: 'DOCKERFILE', value: o.dockerfile, type: 'PLAINTEXT' },
           { name: 'CONTEXT', value: o.context, type: 'PLAINTEXT' },
+          { name: 'RUNTIME', value: o.runtime, type: 'PLAINTEXT' },
         ],
       }),
     );
@@ -230,6 +254,106 @@ export class AwsProjectsCloud implements ProjectsCloud {
       (r.Stacks?.[0]?.Outputs ?? []).map((o) => [o.OutputKey!, o.OutputValue!]),
     );
   }
+
+  // ---------- apps on Lambda (D43) ----------
+
+  async createRevision({ project, env, tag, spec }: { project: string; env: DeployEnv; tag: string; spec: DeploySpec }): Promise<string> {
+    const code = { Bucket: await this.platform('code-bucket'), Key: lambdaCodeKey(project, tag) };
+    const { VersionId } = await this.s3.send(new HeadObjectCommand(code));
+    const role = (await this.stackOutputs(project))[env === 'qa' ? 'QaRoleArn' : 'ProdRoleArn'];
+    if (!role) throw new Error(`the ${env} role is missing from the project stack's outputs`);
+    const r = await this.lambda.send(
+      new CreateWebFunctionRevisionCommand({
+        functionName: lambdaFunctionName(this.stage, project, env),
+        description: tag,
+        buildConfig: {
+          codeConfig: { s3Object: { bucket: code.Bucket, key: code.Key, versionId: VersionId } },
+          runtimeConfig: { runtime: LAMBDA_RUNTIME },
+        },
+        serviceConfig: {
+          executionRoleArn: role,
+          timeoutSeconds: 60, // as CloudFront waits
+          environmentVariables: {
+            ...spec.services[0].env,
+            POOF_ENV: env,
+            POOF_PROJECT: project,
+            POOF_RELEASE: tag,
+            // Names, not values: a revision's env vars are readable in plain text.
+            POOF_SECRET_PREFIX: projectSecretPrefix(this.stage, project),
+            POOF_SECRETS: secretNames(spec).join(','),
+          },
+          telemetryConfig: { loggingConfig: { logGroup: lambdaLogGroupName(this.stage, project, env) } },
+        },
+      }),
+    );
+    return r.revisionId!;
+  }
+
+  async revision(project: string, env: DeployEnv, id: string) {
+    const r = await this.lambda.send(
+      new GetWebFunctionRevisionCommand({ functionName: lambdaFunctionName(this.stage, project, env), revisionId: id }),
+    );
+    const status: JobStatus = r.state === 'Active' ? 'succeeded' : r.state === 'Failed' ? 'failed' : 'running';
+    const why = r.errors?.map((e) => e.errorMessage).filter(Boolean).join('; ');
+    return { status, detail: why || r.stateReason || String(r.state) };
+  }
+
+  private getEndpoint(project: string, env: DeployEnv, name: LambdaEndpoint) {
+    return this.lambda.send(
+      new GetWebFunctionEndpointCommand({
+        functionName: lambdaFunctionName(this.stage, project, env),
+        endpointName: LAMBDA_ENDPOINTS[name],
+      }),
+    );
+  }
+
+  async endpoint(project: string, env: DeployEnv, name: LambdaEndpoint, revisionId: string) {
+    const e = await this.getEndpoint(project, env, name);
+    const detail = e.updateStatusReason || e.stateReason || String(e.updateStatus ?? e.state);
+    if (e.state === 'Pending' || e.updateStatus === 'InProgress') return { status: 'running' as const, detail };
+    if (e.state === 'Failed' || e.updateStatus === 'Failed') return { status: 'failed' as const, detail };
+    const there = e.revisionWeights?.length === 1 && e.revisionWeights[0].revisionId === revisionId;
+    return { status: there ? ('succeeded' as const) : ('other' as const), detail };
+  }
+
+  async pointEndpoint(project: string, env: DeployEnv, name: LambdaEndpoint, revisionId: string): Promise<void> {
+    await this.lambda.send(
+      new UpdateWebFunctionEndpointCommand({
+        functionName: lambdaFunctionName(this.stage, project, env),
+        endpointName: LAMBDA_ENDPOINTS[name],
+        revisionWeights: [{ revisionId, weight: 100 }],
+      }),
+    );
+  }
+
+  async probeNext(project: string, env: DeployEnv, path: string) {
+    try {
+      const { domainName } = await this.getEndpoint(project, env, 'next');
+      const url = new URL(path, `https://${domainName}`);
+      const signer = new SignatureV4({ service: 'lambda', region: this.region, credentials: this.lambda.config.credentials, sha256: Sha256 });
+      const { headers } = await signer.sign({
+        method: 'GET',
+        protocol: 'https:',
+        hostname: url.hostname,
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams),
+        headers: { host: url.hostname, 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD' },
+      });
+      const res = await fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(20_000) });
+      return { ok: res.status < 400, detail: `${res.status} from ${url.pathname}` };
+    } catch (e) {
+      return { ok: false, detail: (e as Error).message };
+    }
+  }
+
+  async lambdaLog(project: string, env: DeployEnv, from: Date): Promise<string> {
+    const r = await this.logs.send(
+      new FilterLogEventsCommand({ logGroupName: lambdaLogGroupName(this.stage, project, env), startTime: from.getTime(), limit: 200 }),
+    );
+    return (r.events ?? []).map((e) => e.message?.trimEnd() ?? '').join('\n');
+  }
+
+  // ---------- apps on the projects host ----------
 
   release(project: string, env: 'qa' | 'prod', tag: string): Promise<string> {
     return this.host(`release ${project} ${env}`, `release ${project} ${env} ${tag}`);
@@ -337,5 +461,28 @@ export class AwsProjectsCloud implements ProjectsCloud {
         SecretString: value,
       }),
     );
+  }
+}
+
+/** SHA-256 for the request signer, from Node's own crypto. */
+class Sha256 {
+  private hash;
+  constructor(private readonly secret?: string | ArrayBuffer | ArrayBufferView) {
+    this.hash = this.create();
+  }
+  private create() {
+    if (this.secret === undefined) return createHash('sha256');
+    const s = this.secret;
+    const key = typeof s === 'string' ? s : ArrayBuffer.isView(s) ? new Uint8Array(s.buffer, s.byteOffset, s.byteLength) : new Uint8Array(s);
+    return createHmac('sha256', key);
+  }
+  update(data: Uint8Array | string): void {
+    this.hash.update(data);
+  }
+  async digest(): Promise<Uint8Array> {
+    return new Uint8Array(this.hash.digest());
+  }
+  reset(): void {
+    this.hash = this.create();
   }
 }

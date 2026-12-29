@@ -73,15 +73,66 @@ describe('builds', () => {
     expect(s).not.toContain('secretsmanager');
     expect(s).not.toContain('cloudformation');
     expect(s).not.toContain('iam:PassRole');
+    expect(s).not.toContain('lambda:');
+  });
+
+  it('can add Lambda packages, not read or delete them (D43)', () => {
+    const s = roleStatements('BuildRoleDefaultPolicy').filter((x: any) => flat(x.Resource).includes('LambdaCode'));
+    expect(s.map((x: any) => x.Action)).toEqual(['s3:PutObject']);
+  });
+});
+
+describe('Lambda code bucket (D43)', () => {
+  it('is versioned, never expires live code, and is readable by project functions only', () => {
+    t.hasResourceProperties('AWS::S3::Bucket', {
+      VersioningConfiguration: { Status: 'Enabled' },
+      LifecycleConfiguration: { Rules: [{ NoncurrentVersionExpiration: { NoncurrentDays: 7 }, ExpiredObjectDeleteMarker: true, Status: 'Enabled' }] },
+    });
+    t.hasResourceProperties('AWS::S3::BucketPolicy', {
+      PolicyDocument: Match.objectLike({
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Sid: 'LambdaReadsCode',
+            Condition: {
+              StringEquals: { 'aws:SourceAccount': '111111111111' },
+              ArnLike: { 'aws:SourceArn': 'arn:aws:lambda:eu-north-1:111111111111:web-function/poof-proj-dev-*/revision/*' },
+            },
+          }),
+        ]),
+      }),
+    });
   });
 });
 
 describe('applying project stacks', () => {
-  it('uses a CloudFormation role with no IAM and only the catalog resource types', () => {
+  it('uses a CloudFormation role with only the catalog resource types', () => {
     const s = roleStatements('CfnExecRoleDefaultPolicy');
     const actions = s.flatMap((x: any) => [x.Action].flat()).filter(Boolean);
-    expect(actions.some((a: string) => a.startsWith('iam:'))).toBe(false);
-    expect(new Set(actions.map((a: string) => a.split(':')[0]))).toEqual(new Set(['ecr', 'secretsmanager', 'ssm', 'cloudfront']));
+    expect(new Set(actions.map((a: string) => a.split(':')[0]))).toEqual(
+      new Set(['ecr', 'secretsmanager', 'ssm', 'cloudfront', 'lambda', 's3', 'iam', 'logs']),
+    );
+  });
+
+  it('lets that role write only app roles, with the boundary, for Lambda only (D43)', () => {
+    const s = roleStatements('CfnExecRoleDefaultPolicy').filter((x: any) => flat(x.Action ?? '').includes('iam:'));
+    for (const x of s) expect(x.Resource).toBe('arn:aws:iam::111111111111:role/poof-proj-dev-*');
+    const writes = s.filter((x: any) => /iam:(Create|Put|Attach|Update|Pass)/.test(flat(x.Action)));
+    expect(writes.map((x: any) => x.Sid)).toEqual(['WriteProjectRoles', 'PassProjectRoles']);
+    expect(writes[0].Action).toEqual(['iam:CreateRole', 'iam:PutRolePolicy']);
+    expect(writes[0].Condition).toEqual({ StringEquals: { 'iam:PermissionsBoundary': { Ref: expect.stringContaining('LambdaBoundary') } } });
+    expect(writes[1].Condition).toEqual({ StringEquals: { 'iam:PassedToService': 'lambda.amazonaws.com' } });
+    // Nothing takes the boundary off, attaches a managed policy or changes who may use a role.
+    expect(flat(s)).not.toMatch(/PermissionsBoundary"[^:]|iam:(Attach|UpdateAssume|PutRolePermissions|DeleteRolePermissions)|iam:\*/);
+  });
+
+  it('caps app roles at project secrets and logs, never the platform secret', () => {
+    const b = policies((_, r) => r.Properties.ManagedPolicyName === 'poof-projects-lambda-boundary-dev');
+    expect(b.filter((x: any) => x.Effect === 'Allow').flatMap((x: any) => [x.Action].flat())).toEqual([
+      'secretsmanager:GetSecretValue',
+      'logs:CreateLogStream',
+      'logs:PutLogEvents',
+    ]);
+    expect(flat(b.find((x: any) => x.Effect === 'Deny').Resource)).toContain('poof-projects/dev/platform/*');
   });
 
   it('lets that role change only distributions the project stacks made', () => {
@@ -151,7 +202,19 @@ describe("Poof's control policy", () => {
   it("can't change the platform or create infrastructure itself", () => {
     expect(s.find((x: any) => x.Sid === 'PlatformReadOnly').Effect).toBe('Deny');
     const actions = flat(s.filter((x: any) => x.Effect !== 'Deny').map((x: any) => x.Action));
-    expect(actions).not.toMatch(/cloudformation:(Create|Update|Delete|ExecuteChangeSet)|iam:|cloudfront:/);
+    expect(actions).not.toMatch(/cloudformation:(Create|Update|Delete|ExecuteChangeSet)|iam:(?!PassRole)|cloudfront:|lambda:(Delete|Put|CreateWebFunction"|CreateWebFunctionEndpoint)/);
+  });
+
+  it('releases only to project functions, with their own roles, and calls only `next` (D43)', () => {
+    const by = (sid: string) => s.find((x: any) => x.Sid === sid);
+    expect(by('ReleaseToLambda').Resource).toEqual(
+      ['', '/*'].map((x) => `arn:aws:lambda:eu-north-1:111111111111:web-function/poof-proj-dev-*${x}`),
+    );
+    expect(by('CheckLambdaRelease').Resource).toMatch(/web-function\/poof-proj-dev-\*\/endpoint\/next$/);
+    expect(by('PassProjectRoles')).toMatchObject({
+      Resource: 'arn:aws:iam::111111111111:role/poof-proj-dev-*',
+      Condition: { StringEquals: { 'iam:PassedToService': 'lambda.amazonaws.com' } },
+    });
   });
 });
 
@@ -168,7 +231,7 @@ describe('alarms and parameters', () => {
   });
 
   it('publishes what project stacks, the host and Poof read', () => {
-    for (const p of ['origin-domain', 'bundle', 'registry', 'artifacts-bucket', 'backups-bucket', 'host-instance-id']) {
+    for (const p of ['origin-domain', 'bundle', 'registry', 'artifacts-bucket', 'backups-bucket', 'host-instance-id', 'code-bucket', 'lambda-oac-id', 'viewer-host-function-arn']) {
       t.hasResourceProperties('AWS::SSM::Parameter', { Name: `/poof-projects/dev/platform/${p}` });
     }
     t.hasResourceProperties('AWS::SecretsManager::Secret', { Name: 'poof-projects/dev/platform/origin-secret' });

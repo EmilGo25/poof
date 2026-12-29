@@ -17,17 +17,30 @@ export const PROPOSAL_PROMPT = `Make this repository deployable by Poof Publish,
    strictly; use only these keys:
 
    deploy:
+     runtime: lambda                # or ec2, see below
      services:
        - name: web                  # lowercase
          port: 3000                 # the port the app listens on inside the container
          health: /api/health
          dockerfile: Dockerfile     # optional, relative to the repo root
          context: .                 # optional
-         memory: 512                # optional, MiB, 128-1024
+         memory: 512                # optional, MiB, 128-1024 (ec2 only)
          env: { NODE_ENV: production }   # optional; plain, non-secret values only
          secrets: [API_KEY]         # names only, for values the app reads from env (see .env.example)
-         migrate: npx prisma migrate deploy   # optional, only if the app has DB migrations
-     postgres: { version: 17 }      # only if the app needs Postgres; Poof sets DATABASE_URL
+         migrate: npx prisma migrate deploy   # optional, ec2 only, if the app has DB migrations
+     postgres: { version: 17 }      # ec2 only, if the app needs Postgres; Poof sets DATABASE_URL
+
+   Always write runtime. Use lambda (AWS Lambda; it stops when nobody uses the app, so it costs
+   nothing then) unless the app needs something only ec2 (an always-on container) has:
+   - a server that isn't Node.js, Postgres, a migrate command, or system packages at run time;
+   - files it writes and must keep: on lambda only /tmp is writable, and it's lost between uses;
+   - work outside a request: background jobs, timers, in-memory state shared between visitors,
+     WebSockets, or a request longer than 60 seconds.
+   For lambda, the image must start with \`node <file>\` (not npm start or a shell script), run on
+   Node.js 24, use a glibc base image such as node:24-slim (not alpine), and have everything the app
+   needs inside its WORKDIR; Poof runs that folder on Lambda, not the image. Next.js needs
+   output: "standalone". Give your reason for the runtime in the PR description.
+   If poof.yaml already has a deploy: section, keep its runtime, also when it names none.
 
    Exactly one service. Never put secret values anywhere in the repo. Don't use PORT,
    DATABASE_URL or POOF_* as env or secret names: Poof sets them.

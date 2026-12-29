@@ -34,6 +34,26 @@ export const releaseParam = (stage: string, project: string, env: string) =>
 /** Container logs (D38): Poof's own host, and the projects host (streams `<project>/<env>/<app|db>`). */
 export const hostLogGroupName = (stage: string) => `/poof/${stage}/host`;
 export const projectLogGroupName = (stage: string) => `/poof-projects/${stage}/apps`;
+/**
+ * Apps on Lambda (D43): one Web Function per environment, with an execution role and a log group
+ * of its own. Function and role share a name; IAM scopes both by the `poof-proj-<stage>-` prefix.
+ */
+export const lambdaFunctionName = (stage: string, project: string, env: string) => `poof-proj-${stage}-${project}-${env}`;
+export const lambdaRoleName = lambdaFunctionName;
+/** Lambda also writes to `<group>.local` and copies it here. */
+export const lambdaLogGroupName = (stage: string, project: string, env: string) =>
+  `/poof-projects/${stage}/lambda/${project}-${env}`;
+/** `live` serves the public address. `next` gets a new revision first, for its health check. */
+export const LAMBDA_ENDPOINTS = { live: 'live', next: 'next' } as const;
+export const lambdaCodeKey = (project: string, tag: string) => `${project}/${tag}.zip`;
+/** Answers 503 until the first release. The leading `_` can't be a project name. */
+export const LAMBDA_PLACEHOLDER_KEY = '_poof/placeholder.zip';
+export const LAMBDA_RUNTIME = 'nodejs24.x';
+/** Permissions boundary of every app's execution role. */
+export const lambdaBoundaryName = (stage: string) => `poof-projects-lambda-boundary-${stage}`;
+export const platformCodeBucketParam = (stage: string) => `${platformParamPrefix(stage)}/code-bucket`;
+export const platformLambdaOacParam = (stage: string) => `${platformParamPrefix(stage)}/lambda-oac-id`;
+export const platformViewerHostFnParam = (stage: string) => `${platformParamPrefix(stage)}/viewer-host-function-arn`;
 /** Tag that ties every resource (and its cost) to one project. */
 export const PROJECT_TAG = 'poof:project';
 /** CloudFront tells the host's Caddy which project and environment a request is for. */
