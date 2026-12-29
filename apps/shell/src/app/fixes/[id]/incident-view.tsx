@@ -4,8 +4,10 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Bandage, ExternalLink } from "lucide-react";
+import { Clips } from "@/components/clips";
 import { GatedPage } from "@/components/gated-page";
 import { PhaseBadge, when } from "@/components/phase-badge";
+import { ProofResult } from "@/components/proof-result";
 import { RunStateBadge } from "@/components/run-state-badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -14,7 +16,7 @@ import { api, type FixAttempt, type IncidentDetail, type IncidentPhase } from "@
 const FIXABLE: IncidentPhase[] = ["new", "returned", "fix_failed", "release_failed"];
 
 const NEXT: Record<IncidentPhase, string> = {
-  new: "Claude Code can look for the cause and open a PR with a fix. Nothing merges until you approve it.",
+  new: "Claude Code can look for the cause and open a PR with a fix, once a test proves it. It also records a clip of the error. Nothing merges until you approve it.",
   returned: "The error was seen again after its fix reached prod. The next attempt gets the earlier ones as context.",
   fix_failed: "The last attempt ended without a merged fix. The next one gets its result as context.",
   release_failed: "The fix is merged but its release didn't reach prod. Retry the release on the Publish page, or start another fix.",
@@ -46,6 +48,8 @@ function Attempt({ a, n, slug }: { a: FixAttempt; n: number; slug: string }) {
           <p className="mt-2 whitespace-pre-wrap">{a.summary ?? a.error}</p>
         </details>
       )}
+      {a.proof && <ProofResult proof={a.proof} />}
+      {a.noClip && <p className="text-xs break-words whitespace-pre-wrap text-muted-foreground">No clip: {a.noClip}</p>}
       <div className="flex flex-wrap items-center gap-4 text-sm">
         <Link href={`/runs/${a.id}`} className="underline underline-offset-4">
           Transcript and checks
@@ -103,6 +107,7 @@ function Detail({ id }: { id: string }) {
 
   const { phase, project, attempts } = incident;
   const latest = attempts[0];
+  const filmed = attempts.find((a) => a.clips.length > 0);
   const closed = phase === "resolved" || phase === "ignored";
   const canFix = FIXABLE.includes(phase);
 
@@ -165,6 +170,17 @@ function Detail({ id }: { id: string }) {
           </div>
         </CardContent>
       </Card>
+
+      {filmed && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">What it looks like</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <Clips key={filmed.id} runId={filmed.id} clips={filmed.clips} />
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardHeader>

@@ -197,6 +197,7 @@ describe('Runs (e2e)', () => {
       verify: 'npm test',
       branch: created.branch,
     });
+    expect(inv).toMatchObject({ requireProof: false }); // only fixes of production errors need it
 
     const merged = await http().post(`/runs/${created.id}/approve`).set('Cookie', cookie).expect(200);
     expect(merged.body).toMatchObject({ state: 'merged', mergedSha: 'mergedsha' });

@@ -20,6 +20,11 @@ FROM --platform=linux/arm64 node:22-bookworm-slim
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git ca-certificates openssh-client \
   && rm -rf /var/lib/apt/lists/*
+# Headless Chromium for clips of errors (D42). A layer of its own: it only changes with playwright-core.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browsers
+COPY --from=build /app/node_modules/playwright-core /opt/playwright-core
+RUN node /opt/playwright-core/cli.js install --with-deps --only-shell chromium \
+  && rm -rf /opt/playwright-core /var/lib/apt/lists/* && chmod -R a+rX /opt/browsers
 ENV HOME=/home/node \
     WORKSPACE_DIR=/tmp/poof-work \
     PORT=8080
