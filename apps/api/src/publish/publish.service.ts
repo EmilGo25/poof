@@ -34,6 +34,7 @@ import {
   type RunKind,
   type StageKey,
 } from './graph.js';
+import { deployedSpec } from './deployed.js';
 import { describeLogCheck, parseLogCheck, type LogCheck } from './log-check.js';
 import { PROPOSAL_PROMPT } from './proposal.js';
 
@@ -300,24 +301,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     reason: string | null;
     spec?: DeploySpec;
   }> {
-    let spec = project.deploySpec as DeploySpec | null;
-    if (!spec) {
-      // Only runs since the last completed unpublish: anything before it is already gone.
-      const lastUnpublish = await this.prisma.run.findFirst({
-        where: { projectId: project.id, kind: 'unpublish', state: 'live' },
-        orderBy: { createdAt: 'desc' },
-      });
-      const applied = await this.prisma.run.findFirst({
-        where: {
-          projectId: project.id,
-          kind: { in: ['publish', 'release'] },
-          stages: { some: { key: 'apply', startedAt: { not: null } } },
-          ...(lastUnpublish ? { createdAt: { gt: lastUnpublish.createdAt } } : {}),
-        },
-        orderBy: { createdAt: 'desc' },
-      });
-      spec = (applied?.data as RunData | null)?.spec ?? null;
-    }
+    const spec = await deployedSpec(this.prisma, project);
     if (!spec)
       return { deployed: false, possible: false, reason: 'Nothing was deployed to AWS yet' };
     const active = await this.activeRun(project.id);

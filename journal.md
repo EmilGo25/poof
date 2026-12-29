@@ -421,3 +421,9 @@ Implementation decisions made while building phase 0:
   - **falls back to the spec of the last run that started Apply,** counting only runs since the last completed unpublish;
   - **still waits while a stage is running in AWS.**
 - The overview returns `unpublish: {deployed, possible, reason}`, and the card shows a disabled button with the reason when needed. e2e covers the prompt-craft-arena case and an app with nothing in AWS.
+
+### Remove a registered project from the gateway (2026-12-29)
+- The gateway card gets a red X in its top-left corner that removes the project from Poof: its runs, history, secrets list and settings. The GitHub repo isn't touched, and the project can be registered again.
+- Allowed only when nothing of the project is in AWS (never published, or unpublished). For a deployed app the X isn't shown; unpublish it first. While any run is in progress or waiting (factory PR awaiting approval, or a Publish run), the X is shown disabled with the reason.
+- The existing `DELETE /projects/:id` route had no checks; it now refuses with 409. The "anything in AWS?" logic moved to `publish/deployed.ts`, shared by Unpublish and removal, and the project list returns `removable: {deployed, possible, reason}`.
+- Local dev note: the API crashed on start because main's incidents migration hadn't been applied to the local database. Fixed with `prisma migrate deploy`.

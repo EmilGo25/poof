@@ -368,6 +368,7 @@ sequenceDiagram
   - **When Poof never recorded a spec,** because Apply failed part-way or the run never got past Secrets, the unpublish uses the spec of the last run that started Apply.
   - **While a stage is running in AWS,** unpublish waits until that stage finishes or fails; the page says why.
   - **An app with nothing in AWS** has nothing to unpublish.
+- **Removing the project from Poof** (the red X on its gateway card) is possible once nothing of it is in AWS, either never published or unpublished. No run can be in progress or waiting, including a factory PR awaiting approval. It deletes the project's runs, history and settings in Poof; the GitHub repo isn't touched. The "anything in AWS?" check is shared with Unpublish (`publish/deployed.ts`).
 - **Why this order:**
   - deleting the stack first removes CloudFront, so users and the site check stop reaching the app before anything on the host changes;
   - the final backup then captures the last writes;

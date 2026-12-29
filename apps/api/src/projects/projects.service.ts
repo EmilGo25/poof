@@ -3,7 +3,12 @@ import { allocatePorts, parseManifest, type PoofManifest } from '@poof/manifest'
 import { GitHubService, type Repo } from '../github/github.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { deployedSpec } from '../publish/deployed.js';
+import { ACTIVE_PUBLISH_STATES } from '../publish/graph.js';
 import { isPortOpen } from './port-probe.js';
+
+/** Run states that mean work is under way or waiting on the owner: factory runs, then Publish runs. */
+const IN_PROGRESS = ['queued', 'implementing', 'awaiting_code_approval', 'merging', ...ACTIVE_PUBLISH_STATES];
 
 export interface RegisterProjectInput {
   repoFullName: string;
@@ -43,6 +48,7 @@ export class ProjectsService {
         hasManifest: p.manifest !== null,
         manifestErrors: p.manifestErrors,
         publish: { state: p.publishState, qaUrl: p.qaUrl, prodUrl: p.prodUrl },
+        removable: await this.removable(p),
         environments: await Promise.all(
           p.environments.map(async (e) => {
             // Once Publish has a live release in this env, link to it on AWS instead of localhost.
@@ -144,9 +150,36 @@ export class ProjectsService {
     });
   }
 
+  /**
+   * Removes a registered project from Poof: its runs, history and settings (the GitHub repo isn't
+   * touched). Only when nothing of it is in AWS (never published, or unpublished) and no run is
+   * in progress; otherwise unpublish first, or finish or reject the run.
+   */
   async remove(id: string): Promise<void> {
-    const { count } = await this.prisma.project.deleteMany({ where: { id } });
-    if (count === 0) throw new NotFoundException();
+    const project = await this.prisma.project.findUnique({ where: { id } });
+    if (!project) throw new NotFoundException();
+    const check = await this.removable(project);
+    if (!check.possible) throw new ConflictException(check.reason);
+    await this.prisma.project.delete({ where: { id } });
+  }
+
+  /** Whether remove() would go ahead, and if not, why (shown on the card's X button). */
+  private async removable(
+    project: { id: string; deploySpec: unknown },
+  ): Promise<{ deployed: boolean; possible: boolean; reason: string | null }> {
+    if (await deployedSpec(this.prisma, project))
+      return { deployed: true, possible: false, reason: 'Deployed to AWS: unpublish it first' };
+    const active = await this.prisma.run.findFirst({
+      where: { projectId: project.id, state: { in: [...IN_PROGRESS] } },
+      select: { kind: true },
+    });
+    if (active)
+      return {
+        deployed: false,
+        possible: false,
+        reason: `A ${active.kind === 'change' ? 'factory' : active.kind} run is in progress or waiting for you`,
+      };
+    return { deployed: false, possible: true, reason: null };
   }
 
   private async uniqueSlug(base: string): Promise<string> {
