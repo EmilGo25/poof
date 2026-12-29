@@ -229,6 +229,10 @@ model ProjectSecret {
   project   Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
   name      String
   setAt     DateTime?
+  /// The project's stack has a separate QA secret (D41). False until the first Apply since D41.
+  qaAvailable Boolean @default(false)
+  /// When the owner set a QA value. Null: QA uses the shared value.
+  qaSetAt   DateTime?
 
   @@id([projectId, name])
   @@map("project_secrets")

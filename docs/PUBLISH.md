@@ -271,7 +271,7 @@ sequenceDiagram
 | Resource | Purpose |
 |---|---|
 | ECR repository | the project's images (last 20 kept) |
-| Secrets Manager secrets | one per secret name, created with a random placeholder; one database password per env if the spec has Postgres |
+| Secrets Manager secrets | one per secret name, created with a random placeholder; one more per name for an optional QA value; one database password per env if the spec has Postgres |
 | CloudFront distribution × 2 | the QA and prod addresses (`*.cloudfront.net`) |
 | SSM parameters | the spec (for the host), the QA and prod URLs |
 
@@ -335,12 +335,16 @@ sequenceDiagram
   API->>SM: PutSecretValue (value never logged or stored by Poof)
   API->>API: project_secrets.setAt = now (name + time only)
   API->>API: advance(active run): the Secrets gate passes when all are set
+  O->>API: optional: the same call with env: qa
+  API->>SM: PutSecretValue on the QA secret (project_secrets.qaSetAt = now)
   H->>SM: release.sh reads values into the env file at release time
 ```
 
 - Values only ever go one way, from the browser to Secrets Manager. Poof stores the name and when it was set, and the page never shows a value again.
 - Values must be a single line (1–8192 characters) because they end up in an env file.
 - The Secrets gate is what stops a placeholder from reaching a running app.
+- **QA can have its own values (D41).** Each name has a second secret, `<project>/qa/<NAME>`, which starts with the fixed text `poof:not-set`. On a QA release the host uses it once it's set, and the shared value until then. Any other error reading it stops the release, so QA never gets the shared value by accident. Prod never reads the QA secret.
+- **Apps published before D41** have no QA secrets in their stack yet. Their next release run goes through preview, approval and apply once, even if the spec is unchanged.
 
 ---
 
@@ -426,6 +430,8 @@ erDiagram
   project_secrets {
     string name
     datetime setAt "null until set"
+    boolean qaAvailable "the stack has a QA secret"
+    datetime qaSetAt "null: QA uses the shared value"
   }
   approvals {
     string gate "publish|promote"

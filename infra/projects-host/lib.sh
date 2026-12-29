@@ -58,6 +58,23 @@ secret() {
   else aws secretsmanager get-secret-value --secret-id "poof-projects/$STAGE/$1" --query SecretString --output text; fi
 }
 
+# app_secret <project> <env> <NAME>: QA's own value if the owner set one (D41), else the shared one.
+# Only "not found" (a stack from before D41) and "not set" fall back; any other error stops the
+# release, so QA never gets the shared value by accident.
+QA_SECRET_UNSET='poof:not-set'
+app_secret() {
+  if [ "$2" = qa ]; then
+    local v err missing=ResourceNotFoundException; err="$(mktemp)"
+    [ -z "$POOF_LOCAL" ] || missing='No such file'
+    if v="$(secret "$1/qa/$3" 2>"$err")"; then
+      rm -f "$err"
+      if [ "$v" != "$QA_SECRET_UNSET" ]; then printf '%s\n' "$v"; return 0; fi
+    elif grep -q "$missing" "$err"; then rm -f "$err"
+    else cat "$err" >&2; rm -f "$err"; return 1; fi
+  fi
+  secret "$1/$3"
+}
+
 # upload <file> <key under the backups bucket>
 upload() {
   if [ -n "$POOF_LOCAL" ]; then mkdir -p "$(dirname "$POOF_LOCAL/backups/$2")" && cp "$1" "$POOF_LOCAL/backups/$2"

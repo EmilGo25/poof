@@ -15,6 +15,7 @@ import {
   projectParamPrefix,
   projectRepoName,
   projectSecretPrefix,
+  QA_SECRET_UNSET,
 } from './names.js';
 
 export interface ProjectStackProps extends StackProps {
@@ -65,6 +66,13 @@ export class ProjectStack extends Stack {
         secretName: `${secrets}/${name}`,
         description: `${project}: ${name}, set by the owner in Poof`,
         generateSecretString: { passwordLength: 32, excludePunctuation: true },
+        removalPolicy: RemovalPolicy.DESTROY,
+      });
+      // An optional value for QA only (D41). Until it's set, QA uses the shared one above.
+      new secretsmanager.Secret(this, `QaSecret${name}`, {
+        secretName: `${secrets}/qa/${name}`,
+        description: `${project} qa: ${name}, set by the owner in Poof`,
+        secretStringValue: SecretValue.unsafePlainText(QA_SECRET_UNSET),
         removalPolicy: RemovalPolicy.DESTROY,
       });
     }

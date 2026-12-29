@@ -428,6 +428,12 @@ Implementation decisions made while building phase 0:
 - The existing `DELETE /projects/:id` route had no checks; it now refuses with 409. The "anything in AWS?" logic moved to `publish/deployed.ts`, shared by Unpublish and removal, and the project list returns `removable: {deployed, possible, reason}`.
 - Local dev note: the API crashed on start because main's incidents migration hadn't been applied to the local database. Fixed with `prisma migrate deploy`.
 
+### Separate QA secrets (D41) (2026-12-29)
+- Decided by the owner: before self-healing puts unreviewed fixes on QA (part 3), QA gets its own keys. An app's fixes go to QA before the review only once all its QA values are set; until then it keeps two approvals.
+- Built: the project stack has a second secret per name for QA, the Publish page has a "QA only" field under each secret, and the projects host uses the QA value once it's set. Until then QA keeps using the shared value, so nothing changes for existing apps.
+- An unset QA secret holds a fixed marker instead of a random placeholder, so the host can tell the two apart. If the host can't read a QA secret for any other reason, the release stops instead of falling back to the prod key.
+- Apps published earlier get their QA secrets with their next release, which asks for one extra approval of the AWS changes.
+
 ### Self-healing, part 2: the test proof (D40) (2026-12-29)
 - Built: a fix for a production error needs a regression test that passes on the fix, fails on the old code, and passes on the fix again. The worker runs all three. Without proof, or with failing checks, no PR is opened and nothing is pushed.
 - The agent names the test command itself, because most projects have no test setup (D10). It can't talk its way past the check: the same command has to give both results.

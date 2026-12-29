@@ -141,7 +141,8 @@ export interface PublishOverview {
   };
   /** Unpublish applies once anything reached AWS; a stage running in AWS blocks it for now. */
   unpublish: { deployed: boolean; possible: boolean; reason: string | null };
-  secrets: Array<{ name: string; set: boolean; setAt: string | null }>;
+  /** `qaAvailable`: the app's stack has separate QA secrets. `qaSetAt` null: QA uses the shared value. */
+  secrets: Array<{ name: string; set: boolean; setAt: string | null; qaAvailable: boolean; qaSetAt: string | null }>;
   releases: Release[];
   runs: PublishRun[];
 }
