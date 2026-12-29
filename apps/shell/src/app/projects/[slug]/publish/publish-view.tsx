@@ -60,7 +60,21 @@ function RunBadge({ state, kind }: { state: PublishRunState; kind?: PublishRun["
 }
 
 /** Takes the whole app down and deletes its AWS resources, after typing the project's name. */
-function UnpublishCard({ slug, busy, onUnpublish }: { slug: string; busy: boolean; onUnpublish: () => void }) {
+function UnpublishCard({
+  slug,
+  busy,
+  blocked,
+  cancels,
+  onUnpublish,
+}: {
+  slug: string;
+  busy: boolean;
+  /** Why it can't run right now (a stage is running in AWS), or null. */
+  blocked: string | null;
+  /** The run waiting on you that unpublishing would cancel, if any. */
+  cancels: string | null;
+  onUnpublish: () => void;
+}) {
   const [typed, setTyped] = useState("");
   return (
     <Card className="border-destructive/40">
@@ -76,6 +90,8 @@ function UnpublishCard({ slug, busy, onUnpublish }: { slug: string; busy: boolea
           first and kept for 30 days. The project stays in Poof and can be published again; rollback to today&apos;s releases
           won&apos;t be possible.
         </p>
+        {cancels && <p className="text-amber-700 dark:text-amber-300">This also cancels the {cancels} run that is waiting for you.</p>}
+        {blocked && <p className="text-muted-foreground">{blocked}.</p>}
         <div className="flex flex-wrap items-center gap-2">
           <input
             value={typed}
@@ -84,7 +100,7 @@ function UnpublishCard({ slug, busy, onUnpublish }: { slug: string; busy: boolea
             aria-label={`Type ${slug} to confirm`}
             className="h-9 w-64 rounded-md border bg-transparent px-3 font-mono text-sm"
           />
-          <Button variant="destructive" size="sm" disabled={busy || typed !== slug} onClick={onUnpublish}>
+          <Button variant="destructive" size="sm" disabled={busy || !!blocked || typed !== slug} onClick={onUnpublish}>
             <PowerOff /> Unpublish
           </Button>
         </div>
@@ -630,10 +646,12 @@ function Publish({ slug }: { slug: string }) {
         />
       )}
 
-      {overview.enabled && project.deploySpec !== null && !activeId && (
+      {overview.enabled && overview.unpublish.deployed && current?.kind !== "unpublish" && (
         <UnpublishCard
           slug={slug}
           busy={busy}
+          blocked={overview.unpublish.possible ? null : overview.unpublish.reason}
+          cancels={activeId && current ? RUN_KIND[current.kind].toLowerCase() : null}
           onUnpublish={() => void act(() => api(`/projects/${slug}/unpublish`, { method: "POST", body: JSON.stringify({ confirm: slug }) }))}
         />
       )}

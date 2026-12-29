@@ -403,3 +403,11 @@ Implementation decisions made while building phase 0:
 - Clean up deletes the per-environment release records, which live outside the stack. That's the only new permission for Poof's API: `ssm:DeleteParameter(s)` on `*/{qa,prod}/release`.
 - The docs don't say whether a CloudFormation stack deletion removes a Secrets Manager secret at once or schedules it. Clean up checks each secret and reports any still present, because a scheduled secret would block republishing under the same name. To verify on the first real unpublish.
 - The Publish page shows an Unpublish card (type the project name to confirm) when the project has a stack and no run is active. A finished unpublish shows as "Removed".
+
+### Unpublish for partly deployed apps (2026-12-29)
+- prompt-craft-arena couldn't be unpublished. Its stack existed and its image was built, but its publish run was waiting at the Secrets gate, and unpublish refused while any run was active. The page also only offered Unpublish once the project had a recorded spec, which Apply sets only on success.
+- Unpublish now:
+  - **cancels a run that waits on the owner** (approval, secrets, promote). Its waiting stage fails as "cancelled: the app was unpublished", Retry refuses it, and the cancel takes the run's in-process lock so a tick can't write "waiting" back over it;
+  - **falls back to the spec of the last run that started Apply,** counting only runs since the last completed unpublish;
+  - **still waits while a stage is running in AWS.**
+- The overview returns `unpublish: {deployed, possible, reason}`, and the card shows a disabled button with the reason when needed. e2e covers the prompt-craft-arena case and an app with nothing in AWS.
