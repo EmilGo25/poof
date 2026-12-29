@@ -94,6 +94,9 @@ const stable = (v: unknown): string =>
  * was. A tick advances active runs: each stage handler either starts its work or checks on it.
  * Waits for the owner (approval, secrets, promote) are just stages in `waiting`.
  */
+/** A stage that reported failure (rather than throwing), for the log. */
+class PublishStageError extends Error {}
+
 @Injectable()
 export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly log = new Logger(PublishService.name);
@@ -358,10 +361,22 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
           return;
         }
         let result: StepResult;
+        let thrown: unknown;
         try {
           result = await this.handle(stage.key as StageKey, run, stage);
         } catch (e) {
+          thrown = e;
           result = { status: 'failed', detail: (e as Error).message };
+        }
+        // A gate that fails without throwing is the owner saying no, not an error.
+        const declined = !thrown && (stage.key === 'approval' || stage.key === 'promote');
+        if (result.status === 'failed' && !declined) {
+          this.log.error({
+            err: thrown ?? new PublishStageError(result.detail),
+            stage: stage.key,
+            runId,
+            project: run.project.slug,
+          });
         }
         await this.persist(run, stage, result);
         if (result.status !== 'passed' && result.status !== 'skipped') {
@@ -370,7 +385,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         }
       }
     } catch (e) {
-      this.log.error(`advancing run ${runId}: ${(e as Error).message}`);
+      this.log.error({ err: e, runId });
     } finally {
       this.busy.delete(runId);
     }
@@ -969,7 +984,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         );
         void this.advance(run.id);
       } catch (e) {
-        this.log.warn(`watching ${p.slug}: ${(e as Error).message}`);
+        this.log.warn({ err: e, project: p.slug });
       }
     }
   }

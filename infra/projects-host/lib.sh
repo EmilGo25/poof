@@ -20,6 +20,18 @@ mkdir -p "$ROUTES" "$ROOT/caddy" "$ROOT/caddy-data"
 chmod 700 "$ROOT"
 
 log() { echo "› $*"; }
+# Container logs go to CloudWatch so they outlive the container (D38). non-blocking: containers
+# start and run even when CloudWatch is unreachable. `docker logs` still works (local copy).
+LOG_DRIVER=awslogs; [ -z "$POOF_LOCAL" ] || LOG_DRIVER=json-file
+logs_to() { # <stream> → sets log_opts
+  if [ "$LOG_DRIVER" = awslogs ]; then
+    log_opts=(--log-driver awslogs --log-opt "awslogs-region=$AWS_REGION" --log-opt "awslogs-group=/poof-projects/$STAGE/apps"
+      --log-opt "awslogs-stream=$1" --log-opt mode=non-blocking --log-opt max-buffer-size=4m
+      --log-opt cache-max-size=10m --log-opt cache-max-file=3)
+  else
+    log_opts=(--log-driver json-file --log-opt max-size=10m --log-opt max-file=3)
+  fi
+}
 die() { echo "✗ $*" >&2; exit 1; }
 
 # param <name under /poof-projects/<stage>/>
@@ -51,6 +63,16 @@ render_caddy() {
   {
     echo '{'
     echo '  auto_https off'
+    # Error lines go to CloudWatch (D38): without the headers (the origin secret) and query strings.
+    echo '  log {'
+    echo '    format filter {'
+    echo '      wrap json'
+    echo '      fields {'
+    echo '        request>headers delete'
+    echo '        request>uri regexp \?.* ?*'
+    echo '      }'
+    echo '    }'
+    echo '  }'
     echo '}'
     echo ':80 {'
     echo '  @noorigin not header X-Poof-Origin {$POOF_ORIGIN_SECRET}'
@@ -76,16 +98,18 @@ caddy_reload() { docker exec "$CADDY" caddy reload --config /etc/caddy/Caddyfile
 EDGE=poof-proj-edge
 ensure_caddy() {
   docker network inspect "$EDGE" >/dev/null 2>&1 || docker network create "$EDGE" >/dev/null
-  if [ "$(docker inspect -f '{{.State.Running}}' "$CADDY" 2>/dev/null)" != "true" ]; then
+  # Also replaced once if it still logs locally from before D38.
+  if [ "$(docker inspect -f '{{.State.Running}} {{.HostConfig.LogConfig.Type}}' "$CADDY" 2>/dev/null)" != "true $LOG_DRIVER" ]; then
     docker rm -f "$CADDY" >/dev/null 2>&1 || true
     umask 077
     printf 'POOF_ORIGIN_SECRET=%s\n' "$(secret platform/origin-secret)" > "$ROOT/caddy.env"
-    [ -f "$ROOT/caddy/Caddyfile" ] || render_caddy
+    render_caddy   # always: an older file would log the origin secret
+    logs_to caddy
     log "starting Caddy"
     docker run -d --name "$CADDY" --restart unless-stopped --network "$EDGE" -p "$CADDY_PORT:80" \
       --env-file "$ROOT/caddy.env" --memory 128m \
       -v "$ROOT/caddy:/etc/caddy:ro" -v "$ROOT/caddy-data:/data" \
-      --log-opt max-size=10m --log-opt max-file=3 "$CADDY_IMAGE" >/dev/null
+      "${log_opts[@]}" "$CADDY_IMAGE" >/dev/null
   fi
   for net in $(docker network ls --filter label=poof.project -q); do
     docker network connect "$net" "$CADDY" 2>/dev/null || true

@@ -37,6 +37,6 @@ aws ecr get-login-password | docker login --username AWS --password-stdin "${REG
 API_IMAGE="$REGISTRY/poof-api-$STAGE:$RELEASE"
 SHELL_IMAGE="$REGISTRY/poof-shell-$STAGE:$RELEASE"
 docker pull -q "$API_IMAGE" && docker pull -q "$SHELL_IMAGE"
-API_IMAGE="$API_IMAGE" SHELL_IMAGE="$SHELL_IMAGE" "$HERE/poof-up.sh"
+API_IMAGE="$API_IMAGE" SHELL_IMAGE="$SHELL_IMAGE" LOG_GROUP="/poof/$STAGE/host" "$HERE/poof-up.sh"
 docker image prune -af >/dev/null || true   # the release just replaced
 echo "[deploy] release $RELEASE is live"

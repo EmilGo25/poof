@@ -1,3 +1,17 @@
+# Error lines go to CloudWatch (D38). They would carry the request's headers (the origin secret)
+# and query string (OAuth codes), so drop both.
+{
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				request>uri regexp \?.* ?*
+			}
+		}
+	}
+}
+
 # Only CloudFront may reach the app: it adds X-Poof-Origin with a secret value (from Secrets
 # Manager). The security group also allows only CloudFront's address ranges.
 :80 {

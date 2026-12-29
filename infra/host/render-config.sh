@@ -30,6 +30,7 @@ API_ORIGIN=https://$DOMAIN/api
 POOF_GITHUB_APP_FILE=/etc/poof/github-app.json
 POOF_SETUP_ENABLED=false
 POOF_STAGE=$STAGE
+POOF_LOG_FORMAT=json
 AWS_REGION=$REGION
 WORKER_MODE=agentcore
 FACTORY_RUNTIME_ARN=$(param factory-runtime-arn)

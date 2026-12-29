@@ -39,6 +39,12 @@ describe('projects host', () => {
     expect(s).not.toContain('codebuild');
   });
 
+  it('ships container logs to a 30-day group it can only add to', () => {
+    t.hasResourceProperties('AWS::Logs::LogGroup', { LogGroupName: '/poof-projects/dev/apps', RetentionInDays: 30 });
+    const logs = roleStatements('HostRoleDefaultPolicy').filter((s: any) => flat(s.Resource).includes('ContainerLogs'));
+    expect(logs.map((s: any) => s.Action)).toEqual([['logs:CreateLogStream', 'logs:PutLogEvents']]);
+  });
+
   it('runs Caddy, heal and backup units through the bundle wrapper', () => {
     const userData = flat(json.Resources[Object.keys(json.Resources).find((k) => json.Resources[k].Type === 'AWS::EC2::Instance')!].Properties.UserData);
     for (const unit of ['poof-projects.service', 'poof-projects-heal.timer', 'poof-projects-backup.timer']) expect(userData).toContain(unit);
@@ -158,6 +164,13 @@ describe('core stack with projects', () => {
     const core = Template.fromStack(new PoofCoreStack(new App(), 'Core', { stage: 'dev', host: {}, projects: true, env }));
     const roles = Object.values(core.findResources('AWS::IAM::Role')) as any[];
     expect(flat(roles.map((r) => r.Properties.ManagedPolicyArns))).toContain('policy/poof-projects-control-dev');
+  });
+});
+
+describe('errors dashboard with projects', () => {
+  it('shows the published projects too', () => {
+    const core = Template.fromStack(new PoofCoreStack(new App(), 'CoreLogs', { stage: 'dev', host: {}, projects: true, env }));
+    expect(flat(core.findResources('AWS::CloudWatch::Dashboard'))).toContain('/poof-projects/dev/apps');
   });
 });
 

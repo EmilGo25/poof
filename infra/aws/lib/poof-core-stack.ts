@@ -5,7 +5,7 @@ import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import type { Construct } from 'constructs';
-import { controlPolicyName } from '../../projects/lib/names.js';
+import { controlPolicyName, projectLogGroupName } from '../../projects/lib/names.js';
 import { GithubDeploy } from './github-deploy.js';
 import { PoofHost } from './host.js';
 import { PoofMonitoring } from './monitoring.js';
@@ -236,7 +236,8 @@ export class PoofCoreStack extends Stack {
       stage,
       factoryRuntime:
         this.factoryRuntimeArn && this.factoryRuntimeId ? { arn: this.factoryRuntimeArn, id: this.factoryRuntimeId } : undefined,
-      host: host ? { instanceId: host.instance.instanceId, url: `https://${host.distribution.distributionDomainName}` } : undefined,
+      host: host ? { instanceId: host.instance.instanceId, url: `https://${host.distribution.distributionDomainName}`, logGroup: host.logGroup } : undefined,
+      projectLogs: props.projects ? projectLogGroupName(stage) : undefined,
     });
     // Hourly snapshots of every tagged host: Poof's and the projects host (D37 step 3b).
     if (host) new HostSnapshots(this, 'Snapshots', { stage, alerts: monitoring.topic });

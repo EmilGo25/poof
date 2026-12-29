@@ -55,9 +55,10 @@ if [ -n "$PG" ]; then
     docker rm -f "$DB" >/dev/null 2>&1 || true
     printf 'POSTGRES_USER=app\nPOSTGRES_DB=app\nPOSTGRES_PASSWORD=%s\n' "$PGPASS" > "$DATA/db.env"
     log "starting Postgres $PG"
+    logs_to "$PROJECT/$ENV/db"
     docker run -d --name "$DB" "${labels[@]}" --label poof.role=db --network "$NET" --restart unless-stopped \
       --env-file "$DATA/db.env" --memory 256m -v "$DATA/pg:/var/lib/postgresql/data" \
-      --log-opt max-size=10m --log-opt max-file=3 "postgres:$PG-alpine" >/dev/null
+      "${log_opts[@]}" "postgres:$PG-alpine" >/dev/null
   fi
   for _ in $(seq 60); do docker exec "$DB" pg_isready -q -U app -d app && break; sleep 2; done
   docker exec "$DB" pg_isready -q -U app -d app || die "Postgres didn't become ready"
@@ -81,10 +82,11 @@ fi
 # --- new container beside the old one ---
 NEW="$NAME-$(date +%s)"
 log "starting $NEW"
+logs_to "$PROJECT/$ENV/app"
 docker run -d --name "$NEW" "${labels[@]}" --label poof.role=app --label "poof.release=$TAG" \
   --network "$NET" --env-file "$ENVFILE" --memory "${MEM}m" --restart unless-stopped \
   --cap-drop ALL --security-opt no-new-privileges \
-  --log-opt max-size=10m --log-opt max-file=3 "$IMAGE" >/dev/null
+  "${log_opts[@]}" "$IMAGE" >/dev/null
 
 healthy=""
 for _ in $(seq 40); do
