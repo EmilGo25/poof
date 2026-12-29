@@ -370,3 +370,13 @@ Implementation decisions made while building phase 0:
   - Alarm on API errors, and an errors dashboard.
 - Caddy's error lines include request headers, so they would have copied the origin secret into CloudWatch. Both Caddy configs now drop headers and query strings.
 - The first deploy restarts Poof's Postgres once (cleanly) to move its logs. Running project databases are left alone.
+
+### Log shipping verified in production (2026-12-29)
+- Two failed logins with a made-up code on the live site showed up as one grouped error, fired `poof-dev-api-errors`, and the alert email arrived. No secrets in the logs of either host.
+- form-filler's QA container, re-released at the same version, ships its logs. A published project's app switches over at its next release, not only its database as first noted.
+
+### Publish: Log check stage (D39) (2026-12-29)
+- Asked: a step that checks whether critical and high failures are logged in a project being deployed.
+- Owner's choices: check the app's code (not QA's runtime logs), and warn instead of blocking.
+- Built: the proposal prompt asks the agent to review and add error logging and to end with a report in a fixed format; a `log_check` stage parses it; the approval panel lists it, and the promote panel repeats it when there are gaps. No readable report counts as a warning.
+- Limits: it's the agent's own review, and it runs on the first publish only. form-filler and transcriptor are already published, so they haven't been checked.

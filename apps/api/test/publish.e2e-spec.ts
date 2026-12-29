@@ -59,7 +59,8 @@ const fakeWorker = {
       event({
         type: 'phase_result',
         outcome: 'pr_opened',
-        summary: 'Make deployable',
+        summary:
+          'Make deployable\n\n## Error logging\n- [added] high: api/pay.ts: failed payment call\n- [missing] critical: db.ts: lost connection',
         pr: { number: 11, url: 'https://github.com/owner/shop/pull/11' },
         commitSha: 'abc',
       }),
@@ -272,6 +273,12 @@ describe('Publish (e2e)', () => {
     const inv = invocations[0];
     expect(inv.phase === 'implement' && inv.prompt).toContain('deploy:');
     expect(r.prUrl).toBe('https://github.com/owner/shop/pull/11');
+    // An unlogged critical failure is shown with the approval, and doesn't stop the run.
+    expect(r.logCheck).toMatchObject({ warn: true, items: [{ status: 'missing', severity: 'critical' }, { status: 'added' }] });
+    expect(r.stages.find((s: { key: string }) => s.key === 'log_check')).toMatchObject({
+      status: 'passed',
+      detail: 'warning: 1 not logged, 1 added',
+    });
     const preview = r.stages.find((s: { key: string }) => s.key === 'preview');
     expect(preview.output).toContain('AWS::ECR::Repository');
     // The spec uploaded for the apply job uses the project's slug and the validated deploy section.

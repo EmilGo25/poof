@@ -33,6 +33,7 @@ import {
   type RunKind,
   type StageKey,
 } from './graph.js';
+import { describeLogCheck, parseLogCheck, type LogCheck } from './log-check.js';
 import { PROPOSAL_PROMPT } from './proposal.js';
 
 type Json = Record<string, unknown>;
@@ -70,6 +71,7 @@ interface RunData {
   specKey?: string;
   tag?: string;
   mergedSha?: string;
+  logCheck?: LogCheck;
 }
 
 const PUBLISHABLE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -191,6 +193,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         spec: (r.data as RunData | null)?.spec ?? null,
         sha: (r.data as RunData | null)?.sha ?? null,
         tag: (r.data as RunData | null)?.tag ?? null,
+        logCheck: (r.data as RunData | null)?.logCheck ?? null,
         stages: r.stages.map((s) => ({
           key: s.key,
           position: s.position,
@@ -492,6 +495,8 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         return this.repoAccess(ctx);
       case 'proposal':
         return this.proposal(ctx);
+      case 'log_check':
+        return this.logCheck(ctx);
       case 'spec_check':
         return this.specCheck(ctx);
       case 'preview':
@@ -616,6 +621,11 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
             });
             await setOutcome({ outcome: 'pr_opened', prNumber: e.pr.number });
           } else {
+            // The Log check reads the summary, also when the repo needed no changes.
+            await this.prisma.run.update({
+              where: { id: run.id },
+              data: { summary: e.summary },
+            });
             await setOutcome({
               outcome: e.outcome === 'no_changes' ? 'no_changes' : 'failed',
               summary: e.summary,
@@ -631,6 +641,16 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     } catch (e) {
       await setOutcome({ outcome: 'failed', summary: (e as Error).message });
     }
+  }
+
+  /** Shows the agent's report on error logging (D39). It warns and never fails: the owner decides. */
+  private async logCheck({ run }: Ctx): Promise<StepResult> {
+    const logCheck = parseLogCheck(run.summary);
+    return {
+      status: 'passed',
+      detail: describeLogCheck(logCheck),
+      data: { logCheck },
+    };
   }
 
   /** Release runs: an unchanged deploy spec skips preview, approval and apply. */

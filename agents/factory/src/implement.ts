@@ -94,7 +94,7 @@ export async function* implement(inv: ImplementInvocation): AsyncGenerator<RunEv
         if (verifyOk || attempt > MAX_FIX_ATTEMPTS) break;
         yield event({ type: 'status', step: 'fixing', detail: `attempt ${attempt} of ${MAX_FIX_ATTEMPTS}` });
         yield* agentImpl.run({
-          prompt: `The project's checks failed after your change. Fix the failures, then finish with an updated summary.\n\nCommand: ${verify}\n\nOutput:\n\`\`\`\n${clip(v.output, 6000)}\n\`\`\``,
+          prompt: `The project's checks failed after your change. Fix the failures, then finish with an updated summary, keeping any report the request asked for.\n\nCommand: ${verify}\n\nOutput:\n\`\`\`\n${clip(v.output, 6000)}\n\`\`\``,
           cwd,
           credential,
           instructions: INSTRUCTIONS,

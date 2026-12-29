@@ -92,6 +92,13 @@ export interface PublishStage {
   endedAt: string | null;
 }
 
+/** The agent's review of the app's error logging (D39). */
+export interface LogCheck {
+  reported: boolean;
+  warn: boolean;
+  items: Array<{ status: "ok" | "added" | "missing"; severity: "critical" | "high"; text: string }>;
+}
+
 export interface PublishRun {
   id: string;
   kind: "publish" | "release" | "rollback";
@@ -103,6 +110,7 @@ export interface PublishRun {
   spec: Record<string, unknown> | null;
   sha: string | null;
   tag: string | null;
+  logCheck: LogCheck | null;
   stages: PublishStage[];
 }
 

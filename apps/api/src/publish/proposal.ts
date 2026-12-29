@@ -31,6 +31,25 @@ export const PROPOSAL_PROMPT = `Make this repository deployable by Poof Publish,
 
    Exactly one service. Never put secret values anywhere in the repo. Don't use PORT,
    DATABASE_URL or POOF_* as env or secret names: Poof sets them.
-4. Build and start the app locally if you can, and check the health endpoint answers.
+4. Error logging. Poof collects what the container prints, so a failure that isn't printed is
+   invisible in production. Review the server-side code for these failures:
+   - critical: the app can't start or keep running, or data may be lost (startup, configuration,
+     database connection, migrations, unhandled exceptions and rejections);
+   - high: a user's request or a background job fails (unexpected 5xx, failed calls to a database
+     or external API, a caught error that is swallowed or only turned into an error response).
+   Where one isn't logged, add the logging: use the repo's logger if it has one, otherwise print
+   one line of JSON to stderr with level ("fatal" for critical, "error" for high), errorType,
+   message and stack. Count what the framework already prints as logged. Expected outcomes, such as
+   invalid input or a 404, aren't errors. Never log secrets, tokens, request bodies, headers or
+   personal data. Don't change what the app does, and don't add dependencies for this.
+5. Build and start the app locally if you can, and check the health endpoint answers.
 
-In the PR description, list the secrets the owner must set and anything you couldn't verify.`;
+In the PR description, list the secrets the owner must set and anything you couldn't verify.
+End it with a report on step 4 in exactly this format, one line per failure point, also when you
+changed nothing. Poof reads it, so keep it when you update the summary. Use [ok] for already
+logged, [added] for logging you added, and [missing] for a gap you left, with the reason:
+
+## Error logging
+- [ok] critical: src/server.ts: startup failure
+- [added] high: src/api/orders.ts: failed payment API call
+- [missing] high: src/jobs/sync.ts: failed sync, the error is hidden inside a library`;

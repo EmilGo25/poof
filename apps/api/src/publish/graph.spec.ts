@@ -46,6 +46,7 @@ describe('publish stage graph', () => {
         at(keys, {
           repo_access: 'passed',
           proposal: 'passed',
+          log_check: 'passed',
           preview: 'passed',
           approval: 'waiting',
         }),
@@ -56,6 +57,7 @@ describe('publish stage graph', () => {
         at(keys, {
           repo_access: 'passed',
           proposal: 'passed',
+          log_check: 'passed',
           preview: 'passed',
           approval: 'failed',
         }),

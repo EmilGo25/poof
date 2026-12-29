@@ -16,6 +16,7 @@ import {
   Loader2,
   RotateCcw,
   Rocket,
+  TriangleAlert,
   XCircle,
 } from "lucide-react";
 import { GatedPage } from "@/components/gated-page";
@@ -26,6 +27,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   api,
   API_ORIGIN,
+  type LogCheck,
   type PublishOverview,
   type PublishRun,
   type PublishRunState,
@@ -93,7 +95,7 @@ function Pipeline({ run, now }: { run: PublishRun; now: number }) {
         );
         const head = (
           <div className="flex min-w-0 items-center gap-3">
-            <StageIcon status={s.status} />
+            {s.key === "log_check" && run.logCheck?.warn ? <TriangleAlert className="size-4 text-amber-600" /> : <StageIcon status={s.status} />}
             <span className={`font-medium ${s.status === "pending" || s.status === "skipped" ? "text-muted-foreground" : ""}`}>
               {s.label}
             </span>
@@ -118,6 +120,43 @@ function Pipeline({ run, now }: { run: PublishRun; now: number }) {
   );
 }
 
+const LOG_STATUS = {
+  missing: { label: "Not logged", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" },
+  added: { label: "Added", className: "bg-sky-500/15 text-sky-700 dark:text-sky-300" },
+  ok: { label: "Logged", className: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" },
+} as const;
+
+/** Which critical and high failures the app logs. Informs the decision, never blocks it. */
+function LogCheckSection({ check }: { check: LogCheck }) {
+  return (
+    <div>
+      <h3 className="mb-1 flex items-center gap-1.5 font-medium">
+        {check.warn && <TriangleAlert className="size-4 text-amber-600" />} Error logging
+      </h3>
+      <p className="mb-2 text-muted-foreground">
+        {!check.reported
+          ? "The agent didn't report on error logging, so failures in this app may not show up in the production logs."
+          : check.warn
+            ? "Some critical or high failures aren't logged. You can continue, but you won't see them in the production logs."
+            : "The agent found every critical and high failure it reviewed to be logged."}
+      </p>
+      {check.items.length > 0 && (
+        <ul className="max-h-72 divide-y overflow-auto rounded-lg border">
+          {check.items.map((i, n) => (
+            <li key={n} className="flex items-start gap-2 px-3 py-2">
+              <span className="w-20 shrink-0">
+                <Badge className={`border-transparent ${LOG_STATUS[i.status].className}`}>{LOG_STATUS[i.status].label}</Badge>
+              </span>
+              <span className="w-14 shrink-0 text-xs leading-5 text-muted-foreground">{i.severity}</span>
+              <span className="min-w-0 break-words">{i.text}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function ApprovalPanel({ run, onDecide, busy }: { run: PublishRun; onDecide: (d: "approve" | "reject") => void; busy: boolean }) {
   const diff = run.stages.find((s) => s.key === "preview")?.output;
   return (
@@ -137,6 +176,7 @@ function ApprovalPanel({ run, onDecide, busy }: { run: PublishRun; onDecide: (d:
             <GitPullRequest className="size-4" /> Open the proposal PR <ExternalLink className="size-3.5" />
           </a>
         )}
+        {run.logCheck && <LogCheckSection check={run.logCheck} />}
         {run.spec && (
           <div>
             <h3 className="mb-1 font-medium">Deploy spec</h3>
@@ -192,6 +232,7 @@ function PromotePanel({
             <StageIcon status={test.status} /> QA check: {test.detail}
           </p>
         )}
+        {run.logCheck?.warn && <LogCheckSection check={run.logCheck} />}
         {run.tag && <p className="text-muted-foreground">Image {run.tag}</p>}
         <div className="flex gap-2">
           <Button disabled={busy} onClick={() => onDecide("approve")}>
