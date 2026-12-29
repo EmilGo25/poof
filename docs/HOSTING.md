@@ -94,7 +94,7 @@ filter service = "api" and level = "error"
 To follow one request, filter on `requestId`, which the API also returns as the `X-Request-Id` header. Failed runs carry `runId` and `project`.
 
 - Published projects log in their own format, and whatever they print is stored. An app that prints a secret puts it in CloudWatch.
-- A project database that was already running when D38 was deployed keeps its logs on the host until its container is next created.
+- Project containers that were already running when D38 was deployed keep their logs on the host until they are next created: the app at its next release, the database only when its container is replaced.
 
 ## Operating
 

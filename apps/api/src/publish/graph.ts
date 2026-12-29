@@ -13,6 +13,7 @@ export type StageStatus =
 export type StageKey =
   | 'repo_access'
   | 'proposal'
+  | 'log_check'
   | 'spec_check'
   | 'preview'
   | 'approval'
@@ -43,6 +44,7 @@ export const STAGES: Record<StageKey, StageDef> = {
     kind: 'agent',
     mayskip: ['merge'],
   },
+  log_check: { key: 'log_check', label: 'Log check', kind: 'check' },
   spec_check: {
     key: 'spec_check',
     label: 'Spec check',
@@ -79,6 +81,7 @@ export function stagesFor(kind: RunKind, env?: 'qa' | 'prod'): StageKey[] {
       return [
         'repo_access',
         'proposal',
+        'log_check',
         'preview',
         'approval',
         'merge',

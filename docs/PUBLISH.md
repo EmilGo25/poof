@@ -76,7 +76,7 @@ There are three kinds of run. Each one is a fixed list of stages, created up fro
 flowchart TB
   subgraph publish[publish: first time]
     direction LR
-    ra[Repo access] --> pr[Proposal PR<br/><i>agent</i>] --> pv[Preview<br/>cdk diff] --> ap{{Approval}} --> mg[Merge] --> ay[Apply]
+    ra[Repo access] --> pr[Proposal PR<br/><i>agent</i>] --> lc[Log check] --> pv[Preview<br/>cdk diff] --> ap{{Approval}} --> mg[Merge] --> ay[Apply]
   end
   subgraph release[release: on merge]
     direction LR
@@ -100,6 +100,7 @@ Hexagons are **gates**: the run waits there for the owner.
 |---|---|---|---|
 | Repo access | check | the Poof GitHub App can reach the repo; otherwise waits with an install link | none |
 | Proposal PR | agent | the factory agent makes the repo deployable and opens a PR; `no changes` skips Merge | agent run, in-process |
+| Log check | check | reads the agent's report on which critical and high failures the app logs; gaps, or no report, show as a warning on Approval and Promote. Never fails | none |
 | Spec check | check | reads `poof.yaml` at the new commit; an unchanged `deploy:` skips Preview, Approval and Apply | none |
 | Preview | job | uploads the spec, runs `cdk diff` in CodeBuild, stores the extracted diff | CodeBuild build id |
 | Approval | gate | the owner reviews the PR, spec and diff; Reject closes the PR | approval row |
@@ -182,7 +183,7 @@ The proposal is the only stage where a model decides what to do. It's bounded on
 
 | Boundary | How |
 |---|---|
-| Task | fixed prompt (`proposal.ts`) derived from the deploy skill: Dockerfile for arm64, non-root, `$PORT`; a fast health endpoint; a `deploy:` section with only the allowed keys |
+| Task | fixed prompt (`proposal.ts`) derived from the deploy skill: Dockerfile for arm64, non-root, `$PORT`; a fast health endpoint; a `deploy:` section with only the allowed keys; logging for critical and high failures that aren't logged (D39) |
 | Tools | the factory worker on AgentCore (Claude Agent SDK); the same worker that implements factory runs |
 | Repo access | a 1-hour installation token for this one repo, passed in the invocation, never logged |
 | AWS access | none. The agent writes a spec; Poof validates it and runs CDK itself |
@@ -418,6 +419,7 @@ erDiagram
 - **One shared projects host.** Projects compete for CPU and memory, bounded by per-container memory limits. Heavier projects would need their own host or Fargate.
 - **Forward-only migrations.** A rollback across a schema change needs a manual restore.
 - **The QA check is shallow:** a health path and a home page, until projects declare their own e2e suite.
+- **The log check is the agent's own review**, on the first publish only. It can miss a failure, and code merged later isn't reviewed.
 - **No cost estimate on approval** yet, only the exact resource diff.
 
 ---
