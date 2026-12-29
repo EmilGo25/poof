@@ -330,6 +330,8 @@ deploy:
   * Rollback is a two-stage run (release and check) for one environment.
   * `AwsTarget`'s role is played by `ProjectsCloud` (`cloud.ts`), the one place that calls AWS.
 
+Engineering deep dives (engine, proposal, spec, apply, build, release, secrets, security, failure handling): `docs/PUBLISH.md`.
+
 **Publish UI.** A dedicated page per project, `/projects/<name>/publish`, shows the whole path from repo to live address. It reads the same run events the factory already streams over SSE (`packages/events`), so it updates live.
 
 * **Pipeline view:** the stages in order (Repo access, Analyze, Proposal PR, Approval, Build, Apply, Integrations, Migrate QA, Release QA, Test QA, Promote, Back up and migrate prod, Release prod, Verify, Live), each with its state (waiting, running, passed, failed, skipped), start time and duration. A failed stage shows its error and a link to the full log. Test QA shows the e2e results per test, with screenshots and traces for failures.
