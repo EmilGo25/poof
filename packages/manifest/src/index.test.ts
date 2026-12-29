@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { allocatePorts, parseManifest } from './index.js';
+import { allocatePorts, parseDeploySection, parseManifest } from './index.js';
 
 const formFiller = `
 name: form-filler
@@ -61,5 +61,37 @@ describe('allocatePorts', () => {
   });
   it('skips taken pairs', () => {
     expect(allocatePorts([3010, 3011, 3021])).toEqual({ prod: 3030, qa: 3031 });
+  });
+});
+
+describe('parseDeploySection', () => {
+  const deployOnly = `deploy:
+  services:
+    - name: web
+      port: 3000
+      health: /api/health
+      secrets: [ANTHROPIC_API_KEY]
+`;
+
+  it('accepts a poof.yaml with only a deploy: section (as the proposal agent writes it)', () => {
+    const r = parseDeploySection(deployOnly);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.deploy.services[0]).toMatchObject({ name: 'web', port: 3000, memory: 512 });
+  });
+
+  it('ignores the rest of the manifest', () => {
+    expect(parseDeploySection(`name: Not A Valid Name\n${deployOnly}`).ok).toBe(true);
+  });
+
+  it('reports a missing section and invalid deploy keys with their path', () => {
+    expect(parseDeploySection('name: x')).toEqual({ ok: false, errors: ['no deploy: section'] });
+    const r = parseDeploySection('deploy:\n  services:\n    - { name: web, port: 3000, cpu: 2 }');
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors[0]).toMatch(/^deploy\.services\.0/);
+  });
+
+  it('rejects invalid YAML and a non-mapping root', () => {
+    expect(parseDeploySection('deploy: [').ok).toBe(false);
+    expect(parseDeploySection('- a').ok).toBe(false);
   });
 });

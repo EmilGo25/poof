@@ -41,8 +41,8 @@ writeFileSync(
 
 const SHA1 = '1'.repeat(40);
 const SHA2 = '2'.repeat(40);
-const POOF_YAML = `name: shop
-deploy:
+// As the proposal agent writes it for a repo with no poof.yaml: only a deploy: section.
+const POOF_YAML = `deploy:
   services:
     - name: web
       port: 3000
