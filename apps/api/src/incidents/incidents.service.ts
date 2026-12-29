@@ -1,4 +1,5 @@
 import { ConflictException, Inject, Injectable, Logger, NotFoundException, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
+import type { RunEvent } from '@poof/events';
 import { CONFIG, type PoofConfig } from '../config/config.js';
 import type { Incident, Run } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -153,6 +154,7 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
   async get(id: string) {
     const incident = await this.find(id);
     const releases = await this.releases([incident]);
+    const proofs = await this.proofs(incident.runs.map((r) => r.id));
     return {
       ...this.view(incident, releases),
       excerpt: incident.excerpt,
@@ -167,6 +169,7 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
         costUsd: r.costUsd,
         createdAt: r.createdAt,
         mergedAt: r.mergedAt,
+        proof: proofs.get(r.id) ?? null,
         release: releases.get(r.id) ?? null,
       })),
     };
@@ -248,6 +251,12 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
       attemptCount: i.runs.length,
       costUsd: i.runs.reduce((sum, r) => sum + (r.costUsd ?? 0), 0),
     };
+  }
+
+  /** The last regression-test result of each run: what the test did on the old code and on the fix. */
+  private async proofs(runIds: string[]): Promise<Map<string, Extract<RunEvent, { type: 'proof' }>>> {
+    const rows = await this.prisma.runEvent.findMany({ where: { runId: { in: runIds }, type: 'proof' }, orderBy: { seq: 'asc' } });
+    return new Map(rows.map((r) => [r.runId, r.payload as unknown as Extract<RunEvent, { type: 'proof' }>]));
   }
 
   /** For each merged fix, the release run that carries it: the first to reach prod, else the latest. */

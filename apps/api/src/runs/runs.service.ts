@@ -195,6 +195,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
         },
         branch: run.branch,
         verify: manifest?.factory?.verify,
+        requireProof: run.origin === 'incident',
         context: (run.context as Record<string, unknown> | null) ?? undefined,
         author: await this.github.botAuthor(),
       };

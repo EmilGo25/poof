@@ -40,6 +40,11 @@ const implementInvocationSchema = z.object({
   branch: z.string().regex(/^poof\/[\w.-]+$/),
   /** From poof.yaml `factory.verify`; when absent the worker detects lint/typecheck/test scripts. */
   verify: z.string().optional(),
+  /**
+   * Fixes of production errors (D40): the change must come with a test that fails on the old
+   * code and passes on the new. Without that proof, or with failing checks, no PR is opened.
+   */
+  requireProof: z.boolean().optional(),
   /** Context the widget/shell attached (page URL, selected element …); free-form for now. */
   context: z.record(z.string(), z.unknown()).optional(),
   author: z.object({ name: z.string(), email: z.string() }),
@@ -73,6 +78,20 @@ export const runEventSchema = z.discriminatedUnion('type', [
     command: z.string(),
     ok: z.boolean(),
     output: z.string(),
+    attempt: z.number().int(),
+  }),
+  /** The regression test, run on the fix and on the old code (D40). */
+  z.object({
+    ...base,
+    type: z.literal('proof'),
+    ok: z.boolean(),
+    /** Why the test proves nothing; empty when ok. */
+    reason: z.string(),
+    command: z.string(),
+    files: z.array(z.string()),
+    /** Test output with the fix, and on the old code; empty when it wasn't run. */
+    fixedOutput: z.string(),
+    oldOutput: z.string(),
     attempt: z.number().int(),
   }),
   /** Terminal event of a phase. */

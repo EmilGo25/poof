@@ -421,3 +421,12 @@ Implementation decisions made while building phase 0:
   - **falls back to the spec of the last run that started Apply,** counting only runs since the last completed unpublish;
   - **still waits while a stage is running in AWS.**
 - The overview returns `unpublish: {deployed, possible, reason}`, and the card shows a disabled button with the reason when needed. e2e covers the prompt-craft-arena case and an app with nothing in AWS.
+
+### Self-healing, part 2: the test proof (D40) (2026-12-29)
+- Built: a fix for a production error needs a regression test that passes on the fix, fails on the old code, and passes on the fix again. The worker runs all three. Without proof, or with failing checks, no PR is opened and nothing is pushed.
+- The agent names the test command itself, because most projects have no test setup (D10). It can't talk its way past the check: the same command has to give both results.
+- For projects with no tests, the agent writes a standalone test for the runtime's built-in runner. Checked in the worker image with a TypeScript test and no framework.
+- A test that fails on the old code only because something it imports is new is refused, with the reason sent back to the agent.
+- Ordinary change runs are unchanged: they still open a PR when checks fail, marked as failing.
+- A command that times out now takes everything it started down with it.
+- Known limit: a fix that only updates a dependency can't be proven.

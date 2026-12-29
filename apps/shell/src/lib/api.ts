@@ -197,11 +197,23 @@ export interface Run {
   agentConnection?: { id: string; label: string; agent: string; plan: string | null } | null;
 }
 
+/** The regression test of a fix, run on the old code and on the fix (D40). */
+export interface Proof {
+  ok: boolean;
+  /** Why the test proves nothing; empty when ok. */
+  reason: string;
+  command: string;
+  files: string[];
+  fixedOutput: string;
+  oldOutput: string;
+}
+
 export type RunEvent =
   | { ts: string; type: "status"; step: string; detail?: string }
   | { ts: string; type: "message"; text: string }
   | { ts: string; type: "action"; tool: string; summary: string }
   | { ts: string; type: "verify"; command: string; ok: boolean; output: string; attempt: number }
+  | ({ ts: string; type: "proof"; attempt: number } & Proof)
   | {
       ts: string;
       type: "phase_result";
@@ -251,6 +263,7 @@ export interface Incident {
 export interface FixAttempt
   extends Pick<Run, "id" | "state" | "prNumber" | "prUrl" | "checksState" | "summary" | "error" | "costUsd" | "createdAt"> {
   mergedAt: string | null;
+  proof: Proof | null;
   release: { runId: string; state: PublishRunState; shippedAt: string | null } | null;
 }
 

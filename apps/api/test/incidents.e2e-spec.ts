@@ -42,6 +42,9 @@ let outcome: 'pr_opened' | 'failed' = 'failed';
 const fakeWorker = {
   async *invoke(inv: WorkerInvocation) {
     invocations.push(inv as ImplementInvocation);
+    const proof = { type: 'proof' as const, command: 'node --test a.test.js', files: ['a.test.js'], fixedOutput: 'pass', oldOutput: 'TypeError' };
+    yield toSse(event({ ...proof, ok: false, reason: 'the test also passes on the old code', attempt: 1 }));
+    if (outcome === 'pr_opened') yield toSse(event({ ...proof, ok: true, reason: '', attempt: 2 }));
     yield toSse(
       event({
         type: 'phase_result',
@@ -154,6 +157,8 @@ describe('Incidents (e2e)', () => {
     expect(inv.prompt).toContain('untrusted');
     expect(inv.prompt).not.toContain('no total'); // the prompt is copied into the PR
     expect(JSON.stringify(inv.context)).toContain('no total');
+    expect(inv.requireProof).toBe(true);
+    expect(failed.attempts[0].proof).toMatchObject({ ok: false, reason: 'the test also passes on the old code' });
     expect(inv.context).toMatchObject({ error: { liveCommit: LIVE, times: 2 } });
   });
 
@@ -161,7 +166,7 @@ describe('Incidents (e2e)', () => {
     outcome = 'pr_opened';
     await post(`/incidents/${id}/fix`).expect(200);
     const review = await until(id, 'review');
-    expect(review).toMatchObject({ attemptCount: 2, costUsd: 1 });
+    expect(review).toMatchObject({ attemptCount: 2, costUsd: 1, attempts: [{ proof: { ok: true, oldOutput: 'TypeError' } }, {}] });
     expect(invocations[1].context).toMatchObject({ earlierAttempts: [{ result: 'failed' }] });
     await post(`/incidents/${id}/fix`).expect(409);
     const other = (await list()).find((i) => i.errorType === 'ContainerExited')!;

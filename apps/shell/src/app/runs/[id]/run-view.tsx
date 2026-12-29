@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, CheckCircle2, CircleAlert, ExternalLink, GitPullRequest, KeyRound, Terminal, Wrench, XCircle } from "lucide-react";
+import { ProofResult } from "@/components/proof-result";
 import { GatedPage } from "@/components/gated-page";
 import { isActive, RunStateBadge } from "@/components/run-state-badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -56,6 +57,13 @@ function EventRow({ e }: { e: RunEvent }) {
             </summary>
             <pre className="mt-2 max-h-80 overflow-auto rounded-lg bg-muted p-3 text-xs">{e.output || "(no output)"}</pre>
           </details>
+        </li>
+      );
+    case "proof":
+      return (
+        <li className="flex gap-3 text-sm">
+          {meta}
+          <ProofResult proof={e} />
         </li>
       );
     case "phase_result":
@@ -112,7 +120,7 @@ function RunDetail({ id }: { id: string }) {
       setEvents((prev) => [...prev, e]);
       if (e.type === "status" || e.type === "phase_result" || e.type === "error") load().catch(() => undefined);
     };
-    for (const t of ["status", "auth", "message", "action", "verify", "phase_result", "error"]) source.addEventListener(t, onEvent);
+    for (const t of ["status", "auth", "message", "action", "verify", "proof", "phase_result", "error"]) source.addEventListener(t, onEvent);
     return () => source.close();
   }, [id, load]);
 

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { sh } from './exec.js';
 import { openPullRequest } from './github.js';
 import { getAgent, newOutcome } from './agents/index.js';
+import { PROOF_INSTRUCTIONS, prove } from './prove.js';
 import { getCredential } from './secrets.js';
 import { detectVerifyCommand, installCommand } from './verify.js';
 
@@ -30,7 +31,8 @@ function prTitle(summary: string, prompt: string): string {
 }
 
 /**
- * The `implement` phase (§4.1, §4.2): clone → install → coding agent → verify (≤2 fix loops)
+ * The `implement` phase (§4.1, §4.2): clone → install → coding agent → verify, and for fixes of
+ * production errors prove (D40), with ≤2 fix loops
  * → commit → push → open PR. Yields events as it goes and always ends with `phase_result`.
  */
 export async function* implement(inv: ImplementInvocation): AsyncGenerator<RunEvent> {
@@ -40,8 +42,8 @@ export async function* implement(inv: ImplementInvocation): AsyncGenerator<RunEv
   const root = process.env.WORKSPACE_DIR ?? '/tmp/poof-work';
   const cwd = join(root, inv.runId);
   const authUrl = `https://x-access-token:${token}@github.com/${inv.repo.fullName}.git`;
-  const fail = (summary: string) =>
-    event({ type: 'phase_result', outcome: 'failed', summary, durationMs: Date.now() - started });
+  const fail = (summary: string, costUsd?: number) =>
+    event({ type: 'phase_result', outcome: 'failed', summary, costUsd, durationMs: Date.now() - started });
 
   try {
     yield event({ type: 'status', step: 'credentials' });
@@ -81,28 +83,48 @@ export async function* implement(inv: ImplementInvocation): AsyncGenerator<RunEv
     yield event({ type: 'status', step: 'implementing' });
     const agent = newOutcome();
     const contextNote = inv.context ? `\n\nContext from Poof:\n\`\`\`json\n${JSON.stringify(inv.context, null, 2)}\n\`\`\`` : '';
-    yield* agentImpl.run({ prompt: `${inv.prompt}${contextNote}`, cwd, credential, instructions: INSTRUCTIONS, limits, outcome: agent });
+    const instructions = inv.requireProof ? `${INSTRUCTIONS}\n${PROOF_INSTRUCTIONS}` : INSTRUCTIONS;
+    yield* agentImpl.run({ prompt: `${inv.prompt}${contextNote}`, cwd, credential, instructions, limits, outcome: agent });
     if (!agent.ok) return yield fail(`The agent did not finish successfully.${agent.summary ? `\n${agent.summary}` : ''}`);
 
     let verifyOk: boolean | undefined;
-    if (verify) {
-      for (let attempt = 1; ; attempt++) {
+    let provenBy: string | undefined;
+    for (let attempt = 1; verify || inv.requireProof; attempt++) {
+      let problem: string | null = null;
+      // Finding nothing to fix is a valid answer, even in a repo whose own checks already fail.
+      if (inv.requireProof && (await sh('git add -A && git diff --cached --quiet HEAD', { cwd, secrets })).code === 0) break;
+      if (verify) {
         yield event({ type: 'status', step: 'verifying', detail: verify });
         const v = await sh(verify, { cwd, secrets, timeoutMs: 10 * 60_000 });
         verifyOk = v.code === 0;
         yield event({ type: 'verify', command: verify, ok: verifyOk, output: clip(v.output), attempt });
-        if (verifyOk || attempt > MAX_FIX_ATTEMPTS) break;
-        yield event({ type: 'status', step: 'fixing', detail: `attempt ${attempt} of ${MAX_FIX_ATTEMPTS}` });
-        yield* agentImpl.run({
-          prompt: `The project's checks failed after your change. Fix the failures, then finish with an updated summary, keeping any report the request asked for.\n\nCommand: ${verify}\n\nOutput:\n\`\`\`\n${clip(v.output, 6000)}\n\`\`\``,
-          cwd,
-          credential,
-          instructions: INSTRUCTIONS,
-          resume: agent.sessionId,
-          limits,
-          outcome: agent,
-        });
+        if (!verifyOk) problem = `The project's checks failed after your change.\n\nCommand: ${verify}\n\nOutput:\n\`\`\`\n${clip(v.output, 6000)}\n\`\`\``;
       }
+      if (!problem && inv.requireProof) {
+        yield event({ type: 'status', step: 'proving', detail: 'the regression test, on the fix and on the old code' });
+        const proof = await prove({ cwd, summary: agent.summary, secrets });
+        if (!proof) break;
+        yield event({ type: 'proof', ...proof, fixedOutput: clip(proof.fixedOutput), oldOutput: clip(proof.oldOutput), attempt });
+        if (proof.ok) provenBy = proof.command;
+        else problem = `Your regression test doesn't prove the fix: ${proof.reason}\n\nOutput with the fix:\n\`\`\`\n${clip(proof.fixedOutput, 3000)}\n\`\`\`\n\nOutput on the old code:\n\`\`\`\n${clip(proof.oldOutput, 3000)}\n\`\`\``;
+      }
+      if (!problem) break;
+      if (attempt > MAX_FIX_ATTEMPTS) {
+        // An unproven fix never reaches the owner as a PR; other changes do, marked as failing.
+        if (inv.requireProof) return yield fail(`No PR was opened, because the fix isn't proven.\n\n${problem}\n\n---\n${agent.summary}`, agent.costUsd);
+        break;
+      }
+      yield event({ type: 'status', step: 'fixing', detail: `attempt ${attempt} of ${MAX_FIX_ATTEMPTS}` });
+      yield* agentImpl.run({
+        prompt: `${problem}\n\nFix this, then finish with an updated summary.`,
+        cwd,
+        credential,
+        instructions,
+        resume: agent.sessionId,
+        limits,
+        outcome: agent,
+      });
+      if (inv.requireProof && !agent.ok) return yield fail(`No PR was opened: the agent stopped before proving the fix.\n${agent.summary}`, agent.costUsd);
     }
 
     const status = await sh('git add -A && git status --porcelain', { cwd, secrets });
@@ -131,7 +153,8 @@ export async function* implement(inv: ImplementInvocation): AsyncGenerator<RunEv
 
     const verifyLine =
       verifyOk === undefined ? '_No checks configured._' : verifyOk ? `✅ \`${verify}\` passed` : `❌ \`${verify}\` failed, see the run log`;
-    const body = `${agent.summary}\n\n---\n**Request**\n> ${inv.prompt.split('\n').join('\n> ')}\n\n**Checks:** ${verifyLine}\n\n<sub>Opened by Poof run \`${inv.runId}\`.</sub>`;
+    const proofLine = provenBy ? `**Regression test:** \`${provenBy}\` fails on the old code and passes with this change\n\n` : '';
+    const body = `${agent.summary}\n\n---\n**Request**\n> ${inv.prompt.split('\n').join('\n> ')}\n\n**Checks:** ${verifyLine}\n\n${proofLine}<sub>Opened by Poof run \`${inv.runId}\`.</sub>`;
     const pr = await openPullRequest({ token, fullName: inv.repo.fullName, head: inv.branch, base: inv.repo.baseBranch, title, body });
 
     yield event({
