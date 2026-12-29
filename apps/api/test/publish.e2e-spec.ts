@@ -15,6 +15,7 @@ import { SESSION_COOKIE, SessionService } from '../src/auth/session.service.js';
 import { GitHubService } from '../src/github/github.service.js';
 import { applyHttpSecurity } from '../src/http-security.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
+import { PROJECT_LOGS } from '../src/incidents/log-source.js';
 import { PROJECTS_CLOUD, type ProjectsCloud } from '../src/publish/cloud.js';
 import { PublishService } from '../src/publish/publish.service.js';
 import { WORKER_CLIENT } from '../src/runs/worker.client.js';
@@ -202,6 +203,8 @@ describe('Publish (e2e)', () => {
       .useValue(fakeSecrets)
       .overrideProvider(PROJECTS_CLOUD)
       .useValue(fakeCloud)
+      .overrideProvider(PROJECT_LOGS)
+      .useValue({ read: async () => ({ events: [], truncated: false }) })
       .compile();
     app = moduleRef.createNestApplication<NestExpressApplication>();
     applyHttpSecurity(app as unknown as NestExpressApplication);

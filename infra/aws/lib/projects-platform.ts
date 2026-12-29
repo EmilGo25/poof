@@ -437,6 +437,12 @@ SCRIPT`,
           actions: ['logs:GetLogEvents', 'logs:FilterLogEvents'],
           resources: [buildLogs.logGroupArn, applyLogs.logGroupArn].map((a) => `${a}:*`),
         }),
+        // Self-healing (D40): Poof looks for errors in the published projects' container logs.
+        new iam.PolicyStatement({
+          sid: 'ReadProjectLogs',
+          actions: ['logs:FilterLogEvents'],
+          resources: [`${arn('logs', `log-group:${projectLogGroupName(stage)}`)}:*`],
+        }),
         new iam.PolicyStatement({
           sid: 'UploadSourcesAndSpecs',
           actions: ['s3:PutObject', 's3:GetObject'],

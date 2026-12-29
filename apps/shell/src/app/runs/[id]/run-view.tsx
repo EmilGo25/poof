@@ -140,8 +140,11 @@ function RunDetail({ id }: { id: string }) {
 
   return (
     <main className="mx-auto w-full max-w-3xl flex-1 space-y-6 px-4 py-8 sm:px-6">
-      <Link href={`/projects/${run.project.slug}`} className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
-        <ArrowLeft className="size-4" /> {run.project.name}
+      <Link
+        href={run.incidentId ? `/fixes/${run.incidentId}` : `/projects/${run.project.slug}`}
+        className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
+      >
+        <ArrowLeft className="size-4" /> {run.incidentId ? "The error it fixes" : run.project.name}
       </Link>
 
       <div className="space-y-2">

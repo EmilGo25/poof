@@ -11,6 +11,9 @@ import { GitHubAppStore } from './github/github-app.store.js';
 import { GitHubService } from './github/github.service.js';
 import { SetupController } from './github/setup.controller.js';
 import { HealthController } from './health/health.controller.js';
+import { IncidentsController } from './incidents/incidents.controller.js';
+import { IncidentsService } from './incidents/incidents.service.js';
+import { CloudWatchProjectLogs, PROJECT_LOGS } from './incidents/log-source.js';
 import { RunsController } from './runs/runs.controller.js';
 import { RunsService } from './runs/runs.service.js';
 import { workerClientProvider } from './runs/worker.client.js';
@@ -26,7 +29,7 @@ import { ProjectsService } from './projects/projects.service.js';
 
 @Module({
   imports: [ConfigModule, PrismaModule],
-  controllers: [HealthController, SetupController, AuthController, ProjectsController, BedrockController, RunsController, ConnectionsController, PublishController],
+  controllers: [HealthController, SetupController, AuthController, ProjectsController, BedrockController, RunsController, ConnectionsController, PublishController, IncidentsController],
   providers: [
     GitHubAppStore,
     GitHubService,
@@ -36,6 +39,8 @@ import { ProjectsService } from './projects/projects.service.js';
     RunsService,
     ConnectionsService,
     PublishService,
+    IncidentsService,
+    { provide: PROJECT_LOGS, useClass: CloudWatchProjectLogs },
     { provide: PROJECTS_CLOUD, useClass: AwsProjectsCloud },
     { provide: SECRET_STORE, useClass: AwsSecretStore },
     workerClientProvider,

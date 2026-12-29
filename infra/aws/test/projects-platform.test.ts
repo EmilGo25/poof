@@ -141,6 +141,13 @@ describe("Poof's control policy", () => {
     expect(res).not.toMatch(/platform/);
   });
 
+  it('can read project logs, not change them (D40)', () => {
+    const st = s.find((x: any) => x.Sid === 'ReadProjectLogs');
+    expect(flat(st.Action)).toContain('logs:FilterLogEvents');
+    expect(flat(st.Resource)).toContain('log-group:/poof-projects/dev/apps:*');
+    expect(flat(s.map((x: any) => x.Action))).not.toMatch(/logs:(Put|Create|Delete)/);
+  });
+
   it("can't change the platform or create infrastructure itself", () => {
     expect(s.find((x: any) => x.Sid === 'PlatformReadOnly').Effect).toBe('Deny');
     const actions = flat(s.filter((x: any) => x.Effect !== 'Deny').map((x: any) => x.Action));
