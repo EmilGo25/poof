@@ -380,3 +380,26 @@ Implementation decisions made while building phase 0:
 - Owner's choices: check the app's code (not QA's runtime logs), and warn instead of blocking.
 - Built: the proposal prompt asks the agent to review and add error logging and to end with a report in a fixed format; a `log_check` stage parses it; the approval panel lists it, and the promote panel repeats it when there are gaps. No readable report counts as a warning.
 - Limits: it's the agent's own review, and it runs on the first publish only. form-filler and transcriptor are already published, so they haven't been checked.
+
+### Self-healing for published projects (D40, design only) (2026-12-29)
+- Asked: when an app crashes or hits a bug, Poof should find the cause in the logs, run Claude Code to fix it, test the fix, and take it through QA to prod, with the owner's review at the end as the only manual step.
+- Decided: no separate service. An `incidents` module in Poof's API detects and groups errors; the existing factory worker and release pipeline do the rest.
+- Decided: one approval for incident runs, after QA and before the merge, so unreviewed code never lands on the default branch. It replaces the separate code and prod gates for these runs only.
+- Decided: fixes start with a "Fix this" button until worker egress is restricted and QA has its own secrets. Reason: log text can come from app visitors, and QA shares prod's keys today.
+- Asked: a page with the history of fixes. Planned as `/fixes`: every incident with all its attempts, and the place where the review happens.
+- Nothing is built yet. Design in `docs/SYSTEM_DESIGN.md` §4.7.
+
+### Unpublish: take an app down and delete its AWS resources (2026-12-29)
+- Decided with the owner:
+  - one action for the whole app (QA and prod), not a lighter "take prod offline";
+  - a final database backup before deleting, kept 30 days by the backups bucket's existing rule.
+- New run kind `unpublish` with four stages:
+  1. Delete AWS stack (`cdk destroy` through the apply job, which already supported it);
+  2. Final backup;
+  3. Take down;
+  4. Clean up.
+- Deleting the stack comes first. That removes CloudFront, so traffic and the site check stop before the backup and before any host data goes.
+- The host's `poof-projects` command list is fixed in its user data, which only runs at first boot. So removal is `release <project> --remove`, which hands off to a new `remove.sh`, and the final backup is `backup <project>`. Neither replaces the projects host. The local smoke test covers both.
+- Clean up deletes the per-environment release records, which live outside the stack. That's the only new permission for Poof's API: `ssm:DeleteParameter(s)` on `*/{qa,prod}/release`.
+- The docs don't say whether a CloudFormation stack deletion removes a Secrets Manager secret at once or schedules it. Clean up checks each secret and reports any still present, because a scheduled secret would block republishing under the same name. To verify on the first real unpublish.
+- The Publish page shows an Unpublish card (type the project name to confirm) when the project has a stack and no run is active. A finished unpublish shows as "Removed".

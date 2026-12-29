@@ -14,6 +14,7 @@ import {
   Hand,
   KeyRound,
   Loader2,
+  PowerOff,
   RotateCcw,
   Rocket,
   TriangleAlert,
@@ -38,7 +39,7 @@ import {
 const ACTIVE: PublishRunState[] = ["running", "awaiting_approval", "awaiting_promotion", "waiting"];
 const isActive = (r: PublishRun) => ACTIVE.includes(r.state);
 
-const RUN_KIND = { publish: "Publish", release: "Release", rollback: "Rollback" } as const;
+const RUN_KIND = { publish: "Publish", release: "Release", rollback: "Rollback", unpublish: "Unpublish" } as const;
 
 const RUN_STATE: Record<PublishRunState, { label: string; className: string }> = {
   running: { label: "Running", className: "bg-sky-500/15 text-sky-700 dark:text-sky-300" },
@@ -50,9 +51,46 @@ const RUN_STATE: Record<PublishRunState, { label: string; className: string }> =
   rejected: { label: "Rejected", className: "bg-muted text-muted-foreground" },
 };
 
-function RunBadge({ state }: { state: PublishRunState }) {
+function RunBadge({ state, kind }: { state: PublishRunState; kind?: PublishRun["kind"] }) {
   const s = RUN_STATE[state];
-  return <Badge className={`border-transparent ${s.className}`}>{s.label}</Badge>;
+  // A finished unpublish isn't "live": the app is gone.
+  const label = kind === "unpublish" && state === "live" ? "Removed" : s.label;
+  const className = kind === "unpublish" && state === "live" ? "bg-muted text-muted-foreground" : s.className;
+  return <Badge className={`border-transparent ${className}`}>{label}</Badge>;
+}
+
+/** Takes the whole app down and deletes its AWS resources, after typing the project's name. */
+function UnpublishCard({ slug, busy, onUnpublish }: { slug: string; busy: boolean; onUnpublish: () => void }) {
+  const [typed, setTyped] = useState("");
+  return (
+    <Card className="border-destructive/40">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <PowerOff className="size-4 text-destructive" /> Unpublish
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <p className="text-muted-foreground">
+          Takes QA and prod offline and deletes the app&apos;s AWS resources: both CloudFront addresses, the image repository
+          with every release, the secrets, and the containers and data on the projects host. Databases are backed up to S3
+          first and kept for 30 days. The project stays in Poof and can be published again; rollback to today&apos;s releases
+          won&apos;t be possible.
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+            placeholder={`Type ${slug} to confirm`}
+            aria-label={`Type ${slug} to confirm`}
+            className="h-9 w-64 rounded-md border bg-transparent px-3 font-mono text-sm"
+          />
+          <Button variant="destructive" size="sm" disabled={busy || typed !== slug} onClick={onUnpublish}>
+            <PowerOff /> Unpublish
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
 }
 
 const when = (ts: string) =>
@@ -413,7 +451,7 @@ function History({
                   <details>
                     <summary className="flex cursor-pointer list-none items-center gap-3 px-3 py-2 [&::-webkit-details-marker]:hidden">
                       <span className="font-medium">{RUN_KIND[r.kind]}</span>
-                      <RunBadge state={r.state} />
+                      <RunBadge state={r.state} kind={r.kind} />
                       <span className="truncate text-xs text-muted-foreground">{r.prompt}</span>
                       <span className="ml-auto shrink-0 text-xs text-muted-foreground">{when(r.createdAt)}</span>
                     </summary>
@@ -546,7 +584,7 @@ function Publish({ slug }: { slug: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="flex flex-wrap items-center gap-2">
-              {RUN_KIND[current.kind]} <RunBadge state={current.state} />
+              {RUN_KIND[current.kind]} <RunBadge state={current.state} kind={current.kind} />
               <span className="text-sm font-normal text-muted-foreground">{when(current.createdAt)}</span>
               {current.prUrl && (
                 <a href={current.prUrl} target="_blank" rel="noreferrer" className="ml-auto inline-flex items-center gap-1 text-sm font-normal underline underline-offset-4">
@@ -589,6 +627,14 @@ function Publish({ slug }: { slug: string }) {
             if (window.confirm(`Release ${r.sha.slice(0, 7)} to ${r.env} again?`))
               void act(() => api(`/projects/${slug}/rollback`, { method: "POST", body: JSON.stringify({ env: r.env, releaseId: r.id }) }));
           }}
+        />
+      )}
+
+      {overview.enabled && project.deploySpec !== null && !activeId && (
+        <UnpublishCard
+          slug={slug}
+          busy={busy}
+          onUnpublish={() => void act(() => api(`/projects/${slug}/unpublish`, { method: "POST", body: JSON.stringify({ confirm: slug }) }))}
         />
       )}
     </main>

@@ -7,7 +7,9 @@
  * preview, approval and apply), and gates wait for the owner.
  */
 
-export type RunKind = 'publish' | 'release' | 'rollback';
+export type RunKind = 'publish' | 'release' | 'rollback' | 'unpublish';
+/** Every run kind Publish owns (factory runs are the other kind of run). */
+export const PUBLISH_KINDS: RunKind[] = ['publish', 'release', 'rollback', 'unpublish'];
 export type StageStatus =
   'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'skipped';
 export type StageKey =
@@ -25,7 +27,11 @@ export type StageKey =
   | 'test_qa'
   | 'promote'
   | 'release_prod'
-  | 'verify_prod';
+  | 'verify_prod'
+  | 'destroy'
+  | 'final_backup'
+  | 'take_down'
+  | 'cleanup';
 
 export interface StageDef {
   key: StageKey;
@@ -62,6 +68,11 @@ export const STAGES: Record<StageKey, StageDef> = {
   promote: { key: 'promote', label: 'Promote', kind: 'gate' },
   release_prod: { key: 'release_prod', label: 'Release prod', kind: 'job' },
   verify_prod: { key: 'verify_prod', label: 'Verify prod', kind: 'check' },
+  // unpublish
+  destroy: { key: 'destroy', label: 'Delete AWS stack', kind: 'job' },
+  final_backup: { key: 'final_backup', label: 'Final backup', kind: 'job' },
+  take_down: { key: 'take_down', label: 'Take down', kind: 'job' },
+  cleanup: { key: 'cleanup', label: 'Clean up', kind: 'check' },
 };
 
 const RELEASE_TAIL: StageKey[] = [
@@ -94,6 +105,10 @@ export function stagesFor(kind: RunKind, env?: 'qa' | 'prod'): StageKey[] {
       return env === 'qa'
         ? ['release_qa', 'test_qa']
         : ['release_prod', 'verify_prod'];
+    // Deleting the stack first removes CloudFront, so traffic (and the site check) stops before
+    // the final backup; only then is the data on the host removed.
+    case 'unpublish':
+      return ['destroy', 'final_backup', 'take_down', 'cleanup'];
   }
 }
 

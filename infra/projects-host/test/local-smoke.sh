@@ -86,4 +86,16 @@ docker restart poof-proj-caddy >/dev/null; sleep 2
 [ "$(body demo.prod)" = v2 ] && pass "routes survive a Caddy restart" || fail "after caddy restart"
 
 run status.sh
+
+# --- unpublish: final backup, then remove everything of the project ---
+run backup.sh demo | tail -1
+ls "$W"/backups/postgres/demo/qa/final-*.sql.gz "$W"/backups/postgres/demo/prod/final-*.sql.gz >/dev/null \
+  && pass "final backup of both databases" || fail "final backup"
+run release.sh demo --remove | tail -1
+[ "$(get demo.prod)" = 404 ] && [ "$(get demo.qa)" = 404 ] && pass "unpublished: both envs → 404" || fail "after remove: $(get demo.prod) $(get demo.qa)"
+[ -z "$(docker ps -aq --filter label=poof.project=demo)" ] && pass "no demo containers left" || fail "containers left"
+docker network inspect proj-demo-qa >/dev/null 2>&1 && fail "qa network left" || pass "networks removed"
+[ ! -e "$W/state/projects/demo" ] && pass "data directory removed" || fail "data left"
+run release.sh demo --remove | tail -1 | grep -q '^REMOVED demo$' && pass "remove is safe to run again" || fail "second remove"
+run backup.sh demo | tail -1 | grep -q '^NO_DATABASE demo$' && pass "final backup with no database" || fail "backup after remove"
 echo "ALL PASSED"

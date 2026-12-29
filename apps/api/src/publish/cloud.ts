@@ -13,10 +13,12 @@ import {
 } from '@aws-sdk/client-codebuild';
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import {
+  DescribeSecretCommand,
   PutSecretValueCommand,
   SecretsManagerClient,
 } from '@aws-sdk/client-secrets-manager';
 import {
+  DeleteParametersCommand,
   GetCommandInvocationCommand,
   GetParameterCommand,
   PutParameterCommand,
@@ -70,6 +72,14 @@ export interface ProjectsCloud {
     tag: string,
   ): Promise<void>;
   putSecret(project: string, name: string, value: string): Promise<void>;
+  /** Unpublish: the final dump of the project's databases to the backups bucket (SSM command id). */
+  backupProject(project: string): Promise<string>;
+  /** Unpublish: removes the project's routes, containers, networks and data from the host (SSM command id). */
+  removeProject(project: string): Promise<string>;
+  /** Unpublish: deletes the per-env release records, which live outside the project stack. */
+  deleteReleaseRecords(project: string): Promise<void>;
+  /** Of these names under the project's secret prefix, the ones that still exist (scheduled deletions included). */
+  remainingSecrets(project: string, names: string[]): Promise<string[]>;
 }
 
 export const PROJECTS_CLOUD = Symbol('PROJECTS_CLOUD');
@@ -221,22 +231,29 @@ export class AwsProjectsCloud implements ProjectsCloud {
     );
   }
 
-  async release(
-    project: string,
-    env: 'qa' | 'prod',
-    tag: string,
-  ): Promise<string> {
-    // Arguments are validated by the caller and again by release.sh; no shell metacharacters reach here.
+  release(project: string, env: 'qa' | 'prod', tag: string): Promise<string> {
+    return this.host(`release ${project} ${env}`, `release ${project} ${env} ${tag}`);
+  }
+
+  backupProject(project: string): Promise<string> {
+    return this.host(`final backup ${project}`, `backup ${project}`);
+  }
+
+  // `release <project> --remove`: the host only accepts the command names in its user data (remove.sh).
+  removeProject(project: string): Promise<string> {
+    return this.host(`unpublish ${project}`, `release ${project} --remove`);
+  }
+
+  /** Runs `poof-projects <args>` on the projects host. Arguments are validated by the caller and again by the scripts; no shell metacharacters reach here. */
+  private async host(comment: string, args: string): Promise<string> {
     const r = await this.ssm.send(
       new SendCommandCommand({
         InstanceIds: [await this.platform('host-instance-id')],
         DocumentName: 'AWS-RunShellScript',
-        Comment: `poof release ${project} ${env}`,
+        Comment: `poof ${comment}`,
         TimeoutSeconds: 900,
         Parameters: {
-          commands: [
-            `/usr/local/bin/poof-projects release ${project} ${env} ${tag}`,
-          ],
+          commands: [`/usr/local/bin/poof-projects ${args}`],
           executionTimeout: ['900'],
         },
       }),
@@ -287,6 +304,30 @@ export class AwsProjectsCloud implements ProjectsCloud {
         Overwrite: true,
       }),
     );
+  }
+
+  async deleteReleaseRecords(project: string): Promise<void> {
+    // Missing names are reported in InvalidParameters, not as an error.
+    await this.ssm.send(
+      new DeleteParametersCommand({
+        Names: [releaseParam(this.stage, project, 'qa'), releaseParam(this.stage, project, 'prod')],
+      }),
+    );
+  }
+
+  async remainingSecrets(project: string, names: string[]): Promise<string[]> {
+    const left: string[] = [];
+    for (const name of names) {
+      try {
+        await this.secrets.send(
+          new DescribeSecretCommand({ SecretId: `${projectSecretPrefix(this.stage, project)}/${name}` }),
+        );
+        left.push(name);
+      } catch (e) {
+        if ((e as { name?: string }).name !== 'ResourceNotFoundException') throw e;
+      }
+    }
+    return left;
   }
 
   async putSecret(project: string, name: string, value: string): Promise<void> {

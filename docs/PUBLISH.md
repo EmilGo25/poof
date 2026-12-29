@@ -70,7 +70,7 @@ All AWS calls from the API go through one interface, `ProjectsCloud` (`apps/api/
 
 ## 3. Runs and the stage graph
 
-There are three kinds of run. Each one is a fixed list of stages, created up front, in order.
+There are four kinds of run. Each one is a fixed list of stages, created up front, in order.
 
 ```mermaid
 flowchart TB
@@ -92,6 +92,10 @@ flowchart TB
     direction LR
     rr[Release env] --> rv[Check env]
   end
+  subgraph unpublish[unpublish: whole app]
+    direction LR
+    ds[Delete AWS stack] --> fb[Final backup] --> td[Take down] --> cu[Clean up]
+  end
 ```
 
 Hexagons are **gates**: the run waits there for the owner.
@@ -111,6 +115,10 @@ Hexagons are **gates**: the run waits there for the owner.
 | Release QA / prod | job | SSM runs `release.sh <project> <env> <tag>` on the projects host | SSM command id |
 | Test QA / Verify prod | check | the health path and `/` answer through the env's CloudFront address | none |
 | Promote | gate | the owner tries QA and promotes; declining ends the run | approval row |
+| Delete AWS stack | job | `cdk destroy` of the project stack in the apply job (unpublish) | CodeBuild build id |
+| Final backup | job | dumps each environment's database to S3 (unpublish) | SSM command id |
+| Take down | job | removes the project's routes, containers, networks and data from the projects host (unpublish) | SSM command id |
+| Clean up | check | deletes the release records, checks the secrets are gone, resets the project (unpublish) | none |
 
 **Why Apply comes before Build:** the project stack creates the ECR repository the build pushes to.
 
@@ -336,6 +344,43 @@ sequenceDiagram
 
 ---
 
+## 11b. Deep dive: unpublish
+
+**Unpublish** takes the whole app down (QA and prod) and deletes its AWS resources. The owner starts it from the Publish page by typing the project's name; there's no gate after that. The project stays registered in Poof and can be published again from scratch.
+
+```mermaid
+sequenceDiagram
+  participant E as Engine
+  participant CB as CodeBuild apply
+  participant H as Projects host
+  participant AWS as SSM · Secrets Manager
+  E->>CB: StartBuild(action=destroy, the project's recorded spec, Poof commit)
+  CB->>CB: cdk destroy PoofProject-<project>-<stage>
+  Note over CB: CloudFront ×2, ECR (with every image), secrets, URL and spec parameters go.<br/>Traffic and the site check stop here.
+  E->>H: backup <project>: pg_dump each env → S3 postgres/<project>/<env>/final-<time>.sql.gz
+  E->>H: release <project> --remove: routes, containers, networks, data directory
+  E->>AWS: delete the per-env release records; DescribeSecret each project secret
+  E->>E: project → not published; live releases → superseded; secret rows deleted
+```
+
+- **Why this order:**
+  - deleting the stack first removes CloudFront, so users and the site check stop reaching the app before anything on the host changes;
+  - the final backup then captures the last writes;
+  - the host data goes only after the backup succeeded.
+- **The backup refuses to skip a database.** If a database container exists but isn't running, the backup stage fails, and nothing on the host is removed.
+- **Safe to retry:** each stage can run again. `cdk destroy` of a deleted stack, the removal script and the record deletion all succeed when there's nothing left.
+- **The host command:** removal runs as `poof-projects release <project> --remove`, which hands off to `remove.sh`. The host's command list is fixed in its user data, which only runs at first boot, so a new command name would mean replacing the projects host.
+- **What remains afterwards:**
+  - the final database dumps, kept 30 days by the backups bucket's lifecycle rule;
+  - the app's container logs in CloudWatch, until their retention expires;
+  - the runs and the release history in Poof.
+- **Secrets:** the Clean up stage checks every project secret with `DescribeSecret`. If one is only scheduled for deletion rather than gone, the stage says so, because a scheduled secret would block publishing the project again under the same name.
+- **Permissions:**
+  - the CloudFormation role already had delete rights on project resources;
+  - the API gains only `ssm:DeleteParameter(s)` on the per-environment release records (`/poof-projects/<stage>/*/{qa,prod}/release`).
+
+---
+
 ## 12. Data model
 
 ```mermaid
@@ -410,6 +455,8 @@ erDiagram
 | Merge to main with a broken build | a release run fails at Build; prod is untouched | push a fix (new release run) or Retry |
 | Projects host reboots, or a container hangs | Docker restarts containers after a reboot; `heal.sh` restarts one that fails 3 health checks in a row | automatic |
 | Projects host lost | hourly snapshots and nightly dumps | `docs/HOSTING.md`, Restore |
+| Unpublish fails part-way | the stage is `failed`; the stages before it stay done (for example the stack is gone but the host data is still there) | fix the cause, **Retry** |
+| Unpublished by mistake | the stack and images are gone; the final database dumps are in S3 for 30 days | publish again, then restore the dump (`docs/HOSTING.md`, Restore) |
 
 ---
 

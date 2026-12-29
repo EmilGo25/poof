@@ -1,4 +1,4 @@
-import { currentStage, runState, STAGES, stagesFor } from './graph.js';
+import { currentStage, PUBLISH_KINDS, runState, STAGES, stagesFor } from './graph.js';
 import { extractDiff } from './publish.service.js';
 
 const at = (keys: string[], statuses: Record<string, string>) =>
@@ -10,10 +10,16 @@ const at = (keys: string[], statuses: Record<string, string>) =>
 
 describe('publish stage graph', () => {
   it('declares every stage used by every run kind', () => {
-    for (const kind of ['publish', 'release', 'rollback'] as const) {
+    for (const kind of PUBLISH_KINDS) {
       for (const key of stagesFor(kind)) expect(STAGES[key]).toBeDefined();
     }
     expect(stagesFor('rollback', 'qa')).toEqual(['release_qa', 'test_qa']);
+  });
+
+  it('unpublishes in an order that stops traffic before data is removed', () => {
+    // Deleting the stack removes CloudFront; the final backup runs before the host data goes.
+    expect(stagesFor('unpublish')).toEqual(['destroy', 'final_backup', 'take_down', 'cleanup']);
+    expect(stagesFor('unpublish').some((k) => STAGES[k].kind === 'gate')).toBe(false);
   });
 
   it('applies the stack before building (the stack creates the image repository)', () => {

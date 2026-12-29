@@ -101,7 +101,7 @@ export interface LogCheck {
 
 export interface PublishRun {
   id: string;
-  kind: "publish" | "release" | "rollback";
+  kind: "publish" | "release" | "rollback" | "unpublish";
   state: PublishRunState;
   prompt: string;
   prUrl: string | null;

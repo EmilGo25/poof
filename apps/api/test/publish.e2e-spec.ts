@@ -141,7 +141,22 @@ const fakeCloud: ProjectsCloud & { putSecret: ReturnType<typeof vi.fn> } = {
   recordRelease: async (project, env, tag) =>
     void releases.push({ project, env, tag }),
   putSecret: vi.fn(async () => undefined),
+  backupProject: async (project) => {
+    const id = `cmd-${++nextId}`;
+    jobs.set(id, { kind: 'host:backup', polls: 0, args: { project } });
+    hostCalls.push(`backup ${project}`);
+    return id;
+  },
+  removeProject: async (project) => {
+    const id = `cmd-${++nextId}`;
+    jobs.set(id, { kind: 'host:remove', polls: 0, args: { project } });
+    hostCalls.push(`remove ${project}`);
+    return id;
+  },
+  deleteReleaseRecords: async (project) => void hostCalls.push(`delete-release-records ${project}`),
+  remainingSecrets: async () => [],
 };
+const hostCalls: string[] = [];
 
 const fakeSecrets = {
   create: vi.fn(),
@@ -496,5 +511,45 @@ describe('Publish (e2e)', () => {
       env: 'qa',
       tag: 'abc1234-00000000',
     });
+  });
+
+  it('unpublishes: deletes the stack, backs up, takes the app down, and resets the project', async () => {
+    await http()
+      .post('/projects/shop/unpublish')
+      .set('Cookie', cookie)
+      .send({ confirm: 'wrong' })
+      .expect(400);
+    const { body: run } = await http()
+      .post('/projects/shop/unpublish')
+      .set('Cookie', cookie)
+      .send({ confirm: 'shop' })
+      .expect(201);
+    expect(run.kind).toBe('unpublish');
+    const r = await waitFor(latest, (x) => x.id === run.id && x.state === 'live');
+    expect(r.stages.map((s: { key: string; status: string }) => `${s.key}:${s.status}`)).toEqual([
+      'destroy:passed',
+      'final_backup:passed',
+      'take_down:passed',
+      'cleanup:passed',
+    ]);
+    // Destroy runs first (CloudFront goes, so traffic stops), with the project's recorded spec.
+    const destroy = [...jobs.values()].find((j) => j.kind === 'apply:destroy')!;
+    expect(JSON.parse(uploads.get((destroy.args as { specKey: string }).specKey)!)).toMatchObject({
+      name: 'shop',
+      deploy: { services: [{ name: 'web' }] },
+    });
+    expect(hostCalls.slice(-3)).toEqual(['backup shop', 'remove shop', 'delete-release-records shop']);
+
+    const o = await overview();
+    expect(o.project).toMatchObject({ publishState: 'unpublished', qaUrl: null, prodUrl: null, releasedSha: null });
+    expect(o.secrets).toEqual([]);
+    expect(o.releases.some((x: { status: string }) => x.status === 'live')).toBe(false);
+    const listed = (await http().get('/projects').set('Cookie', cookie).expect(200)).body.find(
+      (p: { slug: string }) => p.slug === 'shop',
+    );
+    expect(listed.environments.every((e: { hosted: boolean }) => !e.hosted)).toBe(true);
+
+    // Nothing left to remove, and no release on merge for an unpublished project.
+    await http().post('/projects/shop/unpublish').set('Cookie', cookie).send({ confirm: 'shop' }).expect(409);
   });
 });
