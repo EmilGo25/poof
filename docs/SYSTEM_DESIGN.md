@@ -56,6 +56,7 @@ Poof is a **personal gateway and software factory for private AI projects**.
 | D37 | **Publish: hosted deploys for registered projects, "the agent proposes, code applies"** (§4.6). A dedicated Publish page shows every stage live, from analysis to the deployed address, with the approval in the same place. The factory analyzes the repo and proposes, in a PR, a Dockerfile, a health endpoint and a declarative `deploy:` spec in `poof.yaml`. Poof shows the owner the spec, the `cdk diff` and a cost estimate. After approval, Poof's control plane builds (CodeBuild, ARM) and applies a per-project CDK stack made **only of vetted building blocks** (v1: web service, Postgres, secrets) through a restricted CloudFormation execution role, then releases to a shared **projects host** (separate from Poof's) and verifies through the project's own CloudFront address. Each project gets **two environments on that host, QA and prod**, as separate containers with separate databases: a merge goes to QA, the e2e suite runs there, and the owner promotes to prod. The agent never gets AWS write access; read-only AWS MCP tools come in v2, a deploy-failure diagnosis agent in v3. Human-in-the-loop waits stay in Poof's Postgres-backed orchestrator (no LangGraph); Lambda Durable Functions is the upgrade path once Poof runs more than one API instance | Apps differ, so an agent should reason about them, but agent-made AWS changes would bypass review, diffs and cost control, and expose AWS to prompt injection from repo content. No domain yet (owner's choice): one CloudFront distribution per project; subdomains later without redesign. ≈$20/month for the projects host plus a few dollars per project. |
 | D38 | **Production logs in CloudWatch, 30 days** (§8.5): Docker on both hosts ships container logs to `/poof/<stage>/host` and `/poof-projects/<stage>/apps`. The hosted API logs JSON; every 5xx, failed run and failed publish stage has an `errorType` and a `fingerprint` to group by. The dashboard `poof-<stage>-errors` ranks them, and the alarm `poof-<stage>-api-errors` mails the owner | Before this, a deploy deleted the logs of the release it replaced. Chosen over self-hosted SigNoz (needs a 4 GB server of its own, about $31/month, plus ClickHouse and Postgres to operate) and SigNoz Cloud (from $49/month): current volume fits CloudWatch's free allowance. No request tracing or browser errors yet. |
 | D39 | **Publish checks that an app logs its critical and high failures** (§4.6): the proposal agent reviews the server code, adds missing logging in the proposal PR and reports each failure point as logged, added or missing. The Log check stage reads the report and shows it on Approval; gaps are a warning, not a block | Poof can only collect what an app prints (D38), so an error that is caught and dropped is invisible in production. Owner's choice: warn, because the report is an agent's judgement and a false alarm shouldn't stop a release. First publish only; later merges run no agent. |
+| D40 | **Self-healing for published projects, with one review at the end** (§4.7, designed, not built): an `incidents` module in Poof's API, not a separate service, groups production errors into incidents and starts a fix run for each. The fix is proven by a test, released to QA from its PR branch, and waits for one owner approval that merges it and promotes the same image. A Fixes page shows every incident and attempt | For incident runs only, one approval replaces the code gate (D27) and the prod gate (D12); prod still always needs the owner. Starting fixes without a click waits for restricted worker egress (closes part of D33) and separate QA secrets (changes D20). Poof itself is out of scope: D36 covers it. |
 | D22 | **AWS region `eu-north-1`**, profile `poof` (new AWS experience project, FREE plan, $100 credits; Bedrock, AgentCore, ECR, S3, CodeBuild, CloudFormation, Secrets Manager, KMS and CloudWatch are all on the free-plan list) | All AWS resources go there. Other regions are blocked by an organization policy. Bedrock Claude via `eu.*` inference profiles. |
 
 ## 2. Prior art: what we borrow
@@ -332,6 +333,8 @@ deploy:
   * Rollback is a two-stage run (release and check) for one environment.
   * `AwsTarget`'s role is played by `ProjectsCloud` (`cloud.ts`), the one place that calls AWS.
 
+**Unpublish (2026-12-29).** A fourth run kind takes the whole app down: delete the project stack, take a final database backup (kept 30 days), remove the project from the projects host, then reset the project to not published. The owner confirms by typing the project name. Details in `docs/PUBLISH.md` §11b.
+
 Engineering deep dives (engine, proposal, spec, apply, build, release, secrets, security, failure handling): `docs/PUBLISH.md`.
 
 **Publish UI.** A dedicated page per project, `/projects/<name>/publish`, shows the whole path from repo to live address. It reads the same run events the factory already streams over SSE (`packages/events`), so it updates live.
@@ -377,6 +380,42 @@ Engineering deep dives (engine, proposal, spec, apply, build, release, secrets, 
 **Decided (owner, 2026-12-25).**
 1. **Stacks are applied by a CodeBuild project, not by Poof's server.** A second CodeBuild project (`poof-projects-apply`) checks out Poof's repo at the deployed commit and runs `cdk diff` (for the approval screen) and `cdk deploy` for one project's stack. Only its role may pass the restricted CloudFormation execution role; Poof's instance role can only start that build and read its logs and status. Reasons: the power to create infrastructure stays off the server that holds the Claude token and GitHub credentials, a crashed or slow deploy can't affect Poof, and CDK doesn't compete for memory on the 2 GiB host. Cost: 30 to 60 seconds of start-up per run and a few build minutes.
 2. **Migrations are their own stage, run by Poof before the swap.** The spec names the command (`migrate:` on the service, e.g. `npx prisma migrate deploy`). Poof runs it in a one-off container from the new image, on that environment's network and env file, before replacing the running container, so a failure leaves the old version serving. Before every prod migration Poof takes a `pg_dump` to the projects backup bucket, kept 30 days, so a bad migration can be undone. No `migrate:` means no stage. The agent shouldn't also migrate in the image's start command.
+
+### 4.7 Self-healing: from a production error to a reviewed fix (D40)
+
+**Status: designed, not built.** Covers published projects. Poof's own failures stay with the alarms and reboots in D36, because a broken API can't fix itself.
+
+The flow lives in an `incidents` module in Poof's API. It needs the same database, GitHub access, agent connections and run state as the factory, and the heavy work already runs in the worker.
+
+| Step | What happens |
+|---|---|
+| 1. Detect | Every minute the API reads new error lines from the projects' log group (D38), container restarts and failed health checks. It groups them by project, environment and fingerprint into an incident |
+| 2. Fix | The incident starts a run with `origin: incident`. The stack trace, log excerpt and live commit go in the run's context, not its prompt, because the prompt is copied into the PR |
+| 3. Prove | The agent adds a test for the bug. The worker checks that it fails on the old code and passes on the fix. A run whose checks fail stops and notifies the owner; it doesn't reach QA |
+| 4. QA | Poof builds the PR branch and releases it to QA without merging, then runs the QA checks and the project's e2e tests where they exist |
+| 5. Review | The only gate: root cause, diff, test results before and after, and the QA link |
+| 6. Ship | Approve merges the PR and promotes the image that ran in QA. Reject closes the PR and restores the previous QA release. If the default branch moved, Poof rebuilds and retests before approval is possible |
+| 7. Watch | The incident is resolved after a quiet period in prod. If the health check fails or the error returns, Poof rolls prod back and reopens it |
+
+**Limits.** One active fix per project, two attempts per incident, a daily budget and an off switch per project. Outages and missing secrets notify the owner instead of starting a fix. An incident outlives its runs, so a run interrupted by an API restart can be retried.
+
+**Protected files.** A fix that touches the `deploy:` spec, the Dockerfile, database migrations, CI workflows or existing tests waits for the owner before QA. Rolling back an app doesn't undo a migration.
+
+**Before fixes start without a click.** App visitors can write text that ends up in logs, so it can reach the agent:
+* the worker's egress is restricted to the services it needs, and log content is marked as untrusted data;
+* QA gets its own secrets, because unreviewed code runs there.
+
+Until both are in place, the owner starts each fix with a "Fix this" button.
+
+**Fixes page** (`/fixes`, linked from the header, with a filter per project):
+* **List:** each incident's project, error, status, how often and when it was seen, attempts and cost. Incidents waiting for review come first.
+* **Incident page:** a timeline from the first error to the result, including every attempt, failed and rejected ones too. Each step expands to its details: log excerpt, agent transcript, test results, PR, QA and prod releases. The review happens here.
+* **Actions:** approve, reject, retry, ignore this error, and pause self-healing for a project.
+* The history lives in Postgres. The incident keeps its own short log excerpt, because CloudWatch deletes logs after 30 days.
+
+**Order of work:** (1) detection, incidents and the Fixes page with "Fix this"; (2) the test proof in the worker; (3) QA from the PR branch and the single approval; (4) watching prod and automatic rollback; (5) the two safeguards above, then automatic starts.
+
+**Not covered:** bugs that log nothing, such as a wrong result with a 200 response. Those need e2e tests or a report from a user.
 
 ## 5. Chat over projects (R2): LangGraph orchestrator
 
@@ -451,6 +490,9 @@ runs(id, project_id, origin, prompt, context_s3, state, phase, branch, pr_url, m
 run_events(run_id, seq, type, payload jsonb, s3_ref, ts)
 approvals(id, run_id, gate, status, payload jsonb, decided_at)  -- plan | code | prod | permission
 deploys(id, project_id, env, sha, status, started_at, finished_at, log_ref)
+incidents(id, project_id, env, fingerprint, error_type, status, count, first_seen, last_seen, live_sha,
+          log_excerpt, resolved_at)                              -- D40, planned
+runs += incident_id                                              -- D40, planned: one run per attempt
 ```
 
 ## 8. Cross-cutting concerns

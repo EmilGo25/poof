@@ -457,6 +457,12 @@ SCRIPT`,
           actions: ['ssm:GetParameter', 'ssm:GetParametersByPath', 'ssm:PutParameter'],
           resources: [projectParams],
         }),
+        // Unpublish: the release records Poof writes per environment (outside the project stack).
+        new iam.PolicyStatement({
+          sid: 'DeleteReleaseRecords',
+          actions: ['ssm:DeleteParameter', 'ssm:DeleteParameters'],
+          resources: ['qa', 'prod'].map((env) => arn('ssm', `parameter/poof-projects/${stage}/*/${env}/release`)),
+        }),
         new iam.PolicyStatement({
           sid: 'SetProjectSecrets',
           actions: ['secretsmanager:PutSecretValue', 'secretsmanager:DescribeSecret'],

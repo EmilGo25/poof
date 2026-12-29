@@ -132,6 +132,15 @@ describe("Poof's control policy", () => {
     expect(flat(s.find((x: any) => x.Sid === 'ReleaseToHost').Resource)).toContain('document/AWS-RunShellScript');
   });
 
+  it('can delete only the per-environment release records (unpublish)', () => {
+    const del = s.filter((x: any) => flat(x.Action).includes('ssm:Delete'));
+    expect(del.map((x: any) => x.Sid)).toEqual(['DeleteReleaseRecords']);
+    const res = flat(del[0].Resource);
+    expect(res).toMatch(/parameter\/poof-projects\/dev\/\*\/qa\/release/);
+    expect(res).toMatch(/parameter\/poof-projects\/dev\/\*\/prod\/release/);
+    expect(res).not.toMatch(/platform/);
+  });
+
   it("can't change the platform or create infrastructure itself", () => {
     expect(s.find((x: any) => x.Sid === 'PlatformReadOnly').Effect).toBe('Deny');
     const actions = flat(s.filter((x: any) => x.Effect !== 'Deny').map((x: any) => x.Action));

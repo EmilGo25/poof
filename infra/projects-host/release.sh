@@ -5,8 +5,12 @@
 #   3. migrations in a one-off container from the new image; before prod, a database backup
 #   4. the new container starts beside the old one; once healthy, Caddy switches to it and
 #      the old one is removed. Any failure before the switch leaves the old version serving.
+# `release <project> --remove` unpublishes the project (remove.sh). The host's poof-projects
+# command only accepts the names in its user data, which runs at first boot, so new host
+# commands ride on an existing name instead of replacing the instance.
+if [ "${2:-}" = "--remove" ]; then exec "$(dirname "$0")/remove.sh" "$1"; fi
 source "$(dirname "$0")/lib.sh"
-PROJECT="${1:?usage: release.sh <project> <qa|prod> <image-tag>}"; ENV="${2:?}"; TAG="${3:?}"
+PROJECT="${1:?usage: release.sh <project> <qa|prod> <image-tag> | release.sh <project> --remove}"; ENV="${2:?}"; TAG="${3:?}"
 valid_project "$PROJECT"; valid_env "$ENV"
 [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "invalid tag: $TAG"
 

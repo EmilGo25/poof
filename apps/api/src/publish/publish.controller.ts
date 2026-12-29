@@ -40,6 +40,13 @@ export class PublishController {
     return this.publish.rollback(slug, env, releaseId);
   }
 
+  /** Takes the app down and deletes its AWS resources. Body: { confirm: "<slug>" }. */
+  @Post('projects/:slug/unpublish')
+  unpublish(@Param('slug') slug: string, @Body() body: unknown) {
+    const confirm = (body as { confirm?: unknown } | null)?.confirm;
+    return this.publish.unpublish(slug, confirm);
+  }
+
   /** Write-only: the value is never returned or stored by Poof. */
   @Put('projects/:slug/secrets/:name')
   @HttpCode(200)

@@ -18,7 +18,7 @@ import {
 import { randomBytes } from 'node:crypto';
 import { ConnectionsService } from '../agents/connections.service.js';
 import { CONFIG, type PoofConfig } from '../config/config.js';
-import type { Prisma } from '../generated/prisma/client.js';
+import { Prisma } from '../generated/prisma/client.js';
 import { GitHubService } from '../github/github.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { RunsService } from '../runs/runs.service.js';
@@ -27,6 +27,7 @@ import { PROJECTS_CLOUD, type ProjectsCloud } from './cloud.js';
 import {
   ACTIVE_PUBLISH_STATES,
   currentStage,
+  PUBLISH_KINDS,
   runState,
   STAGES,
   stagesFor,
@@ -149,7 +150,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
       this.prisma.run.findMany({
         where: {
           projectId: project.id,
-          kind: { in: ['publish', 'release', 'rollback'] },
+          kind: { in: PUBLISH_KINDS },
         },
         orderBy: { createdAt: 'desc' },
         take: 10,
@@ -255,6 +256,31 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     return run;
   }
 
+  /**
+   * Takes the whole app down (QA and prod) and deletes its AWS resources: the project stack,
+   * then a final database backup (kept 30 days), then everything on the projects host. The
+   * project stays registered and can be published again. `confirm` must be the project's slug.
+   */
+  async unpublish(slug: string, confirm: unknown) {
+    this.requireEnabled();
+    const project = await this.project(slug);
+    if (confirm !== project.slug)
+      throw new BadRequestException(`Type "${project.slug}" to confirm`);
+    if (!PUBLISHABLE.test(project.slug))
+      throw new BadRequestException('invalid project name');
+    if (!project.deploySpec)
+      throw new ConflictException('This project has no AWS stack to remove');
+    await this.requireIdle(project.id);
+    const run = await this.createRun(
+      project.id,
+      'unpublish',
+      `Unpublish ${project.name}`,
+      { spec: project.deploySpec as unknown as DeploySpec },
+    );
+    void this.advance(run.id);
+    return run;
+  }
+
   /** Approves whichever gate the run waits at: the publish approval or the promotion. */
   async approve(runId: string) {
     const gate = await this.waitingGate(runId);
@@ -341,7 +367,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
   async tick(): Promise<void> {
     const active = await this.prisma.run.findMany({
       where: {
-        kind: { in: ['publish', 'release', 'rollback'] },
+        kind: { in: PUBLISH_KINDS },
         state: { in: [...ACTIVE_PUBLISH_STATES] },
       },
       select: { id: true },
@@ -521,6 +547,14 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         return this.release(ctx, 'prod');
       case 'verify_prod':
         return this.check(ctx, 'prod');
+      case 'destroy':
+        return this.destroy(ctx);
+      case 'final_backup':
+        return this.hostStep(ctx, 'backup');
+      case 'take_down':
+        return this.hostStep(ctx, 'remove');
+      case 'cleanup':
+        return this.cleanup(ctx);
     }
   }
 
@@ -953,6 +987,119 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     return { status: 'passed', detail: `${data.tag} live on ${env}`, output };
   }
 
+  // ---------- unpublish ----------
+
+  /** cdk destroy of the project stack, through the apply job (same pinned code, same CFN role). */
+  private async destroy({ run, data, ext }: Ctx): Promise<StepResult> {
+    if (!ext.buildId) {
+      if (!data.spec)
+        return { status: 'failed', detail: 'no deploy spec recorded for this project' };
+      const specKey = await this.uploadSpec(run, data.spec);
+      const buildId = await this.cloud.startApply(
+        'destroy',
+        specKey,
+        this.poofCommit(),
+      );
+      return {
+        status: 'running',
+        detail: 'deleting the project stack (CloudFront takes several minutes)',
+        external: { buildId },
+        data: { specKey },
+      };
+    }
+    const status = await this.cloud.job(ext.buildId);
+    if (status === 'running') return { status: 'running' };
+    const log = await this.cloud.jobLog(ext.buildId);
+    if (status === 'failed')
+      return { status: 'failed', detail: 'cdk destroy failed', output: tail(log) };
+    // The addresses are gone now; nothing should link to them any more.
+    await this.prisma.project.update({
+      where: { id: run.projectId },
+      data: { qaUrl: null, prodUrl: null },
+    });
+    return {
+      status: 'passed',
+      detail: 'project stack deleted: CloudFront, image repository, secrets, parameters',
+      output: tail(log, 4000),
+    };
+  }
+
+  /** A command on the projects host: the final database backup, or removing the project. */
+  private async hostStep(
+    { run, ext }: Ctx,
+    what: 'backup' | 'remove',
+  ): Promise<StepResult> {
+    const slug = run.project.slug;
+    if (!PUBLISHABLE.test(slug))
+      return { status: 'failed', detail: 'invalid project name' };
+    if (!ext.commandId) {
+      const commandId =
+        what === 'backup'
+          ? await this.cloud.backupProject(slug)
+          : await this.cloud.removeProject(slug);
+      return {
+        status: 'running',
+        detail: what === 'backup' ? 'backing up the databases' : 'removing the project from the host',
+        external: { commandId },
+      };
+    }
+    const r = await this.cloud.command(ext.commandId);
+    if (r.status === 'running') return { status: 'running' };
+    const output = tail(`${r.stdout}\n${r.stderr}`.trim(), 8000);
+    if (r.status === 'failed')
+      return {
+        status: 'failed',
+        detail: lastLine(r.stderr) || lastLine(r.stdout) || `${what} failed`,
+        output,
+      };
+    const done = lastLine(r.stdout);
+    const backedUp = /^BACKED_UP \S+ (\d+)$/.exec(done);
+    const detail =
+      what === 'remove'
+        ? 'containers, routes, networks and data removed'
+        : backedUp
+          ? `${backedUp[1]} database(s) backed up to S3 (kept 30 days)`
+          : 'no database to back up';
+    return { status: 'passed', detail, output };
+  }
+
+  /** Deletes what lives outside the stack and resets the project to "not published". */
+  private async cleanup({ run, data }: Ctx): Promise<StepResult> {
+    const slug = run.project.slug;
+    await this.cloud.deleteReleaseRecords(slug);
+    const secrets = await this.prisma.projectSecret.findMany({
+      where: { projectId: run.projectId },
+    });
+    const names = [
+      ...secrets.map((x) => x.name),
+      ...(data.spec?.postgres ? ['qa/db-password', 'prod/db-password'] : []),
+    ];
+    const left = await this.cloud.remainingSecrets(slug, names);
+    await this.prisma.$transaction([
+      this.prisma.release.updateMany({
+        where: { projectId: run.projectId, status: 'live' },
+        data: { status: 'superseded' },
+      }),
+      this.prisma.projectSecret.deleteMany({ where: { projectId: run.projectId } }),
+      this.prisma.project.update({
+        where: { id: run.projectId },
+        data: {
+          publishState: 'unpublished',
+          qaUrl: null,
+          prodUrl: null,
+          deploySpec: Prisma.DbNull,
+          releasedSha: null,
+        },
+      }),
+    ]);
+    return {
+      status: 'passed',
+      detail: left.length
+        ? `unpublished; still in Secrets Manager (scheduled for deletion?): ${left.join(', ')}`
+        : 'unpublished; nothing left in AWS but the final backup',
+    };
+  }
+
   /** Outside-in check through CloudFront: the health path and the home page answer. */
   private async check(
     { run, data, ext }: Ctx,
@@ -1100,7 +1247,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     return this.prisma.run.findFirst({
       where: {
         projectId,
-        kind: { in: ['publish', 'release', 'rollback'] },
+        kind: { in: PUBLISH_KINDS },
         state: { in: [...ACTIVE_PUBLISH_STATES] },
       },
     });
@@ -1109,7 +1256,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
   private async requireIdle(projectId: string): Promise<void> {
     if (await this.activeRun(projectId))
       throw new ConflictException(
-        'This project already has a publish, release or rollback in progress',
+        'This project already has a publish, release, rollback or unpublish in progress',
       );
   }
 
