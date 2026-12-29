@@ -335,7 +335,9 @@ describe('Publish (e2e)', () => {
       prodUrl: siteUrl,
       publishState: 'publishing',
     });
-    expect(o.secrets).toEqual([{ name: 'API_KEY', set: false, setAt: null }]);
+    expect(o.secrets).toEqual([
+      { name: 'API_KEY', set: false, setAt: null, qaAvailable: true, qaSetAt: null },
+    ]);
 
     // Secrets are write-only and must be named by the spec.
     await http()
@@ -359,6 +361,21 @@ describe('Publish (e2e)', () => {
       'API_KEY',
       'sk-test-value',
     );
+
+    // A value for QA only goes to its own secret and leaves the shared one alone (D41).
+    const setAt = (await overview()).secrets[0].setAt;
+    await http()
+      .put('/projects/shop/secrets/API_KEY')
+      .set('Cookie', cookie)
+      .send({ value: 'sk-test-value-qa', env: 'qa' })
+      .expect(200);
+    expect(fakeCloud.putSecret).toHaveBeenLastCalledWith('shop', 'qa/API_KEY', 'sk-test-value-qa');
+    expect((await overview()).secrets[0]).toMatchObject({ setAt, qaSetAt: expect.any(String) });
+    await http()
+      .put('/projects/shop/secrets/API_KEY')
+      .set('Cookie', cookie)
+      .send({ value: 'x', env: 'prod' })
+      .expect(400);
 
     // QA release and check, then the promotion gate.
     r = await waitFor(latest, (x) => x.state === 'awaiting_promotion');
@@ -517,6 +534,26 @@ describe('Publish (e2e)', () => {
       env: 'qa',
       tag: 'abc1234-00000000',
     });
+  });
+
+  it('applies the stack once more for an app from before QA secrets, with approval', async () => {
+    const where = { project: { slug: 'shop' } };
+    await prisma.projectSecret.updateMany({ where, data: { qaAvailable: false, qaSetAt: null } });
+    await http()
+      .put('/projects/shop/secrets/API_KEY')
+      .set('Cookie', cookie)
+      .send({ value: 'x', env: 'qa' })
+      .expect(409);
+
+    head = '4'.repeat(40);
+    await app.get(PublishService).watchMerges();
+    let r = await waitFor(latest, (x) => x.state === 'awaiting_approval');
+    expect(r.stages.find((s: { key: string }) => s.key === 'spec_check').detail).toMatch(/QA secrets/);
+    await http().post(`/publish-runs/${r.id}/approve`).set('Cookie', cookie).expect(200);
+    r = await waitFor(latest, (x) => x.state === 'awaiting_promotion');
+    expect(stage(r, 'apply')).toBe('passed');
+    expect((await overview()).secrets[0]).toMatchObject({ set: true, qaAvailable: true });
+    await http().post(`/publish-runs/${r.id}/reject`).set('Cookie', cookie).expect(200);
   });
 
   it('unpublishes: deletes the stack, backs up, takes the app down, and resets the project', async () => {

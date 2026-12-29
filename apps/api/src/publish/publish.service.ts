@@ -185,6 +185,8 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         name: s.name,
         set: !!s.setAt,
         setAt: s.setAt,
+        qaAvailable: s.qaAvailable,
+        qaSetAt: s.qaSetAt,
       })),
       releases,
       runs: runs.map((r) => ({
@@ -398,8 +400,11 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     return this.runSummary(runId);
   }
 
-  /** Sets a project secret. The value goes to Secrets Manager only; it is never stored or returned. */
-  async setSecret(slug: string, name: string, value: string) {
+  /**
+   * Sets a project secret: the one QA and prod share, or with `env` a value only QA uses (D41).
+   * The value goes to Secrets Manager only; it is never stored or returned.
+   */
+  async setSecret(slug: string, name: string, value: string, env?: 'qa') {
     this.requireEnabled();
     const project = await this.project(slug);
     const row = await this.prisma.projectSecret.findUnique({
@@ -413,10 +418,18 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
       throw new BadRequestException(
         'The value must be one line, 1–8192 characters',
       );
-    await this.cloud.putSecret(project.slug, name, value);
+    if (env === 'qa' && !row.qaAvailable)
+      throw new ConflictException(
+        `${project.slug} gets separate QA secrets with its next release`,
+      );
+    await this.cloud.putSecret(
+      project.slug,
+      env ? `${env}/${name}` : name,
+      value,
+    );
     await this.prisma.projectSecret.update({
       where: { projectId_name: { projectId: project.id, name } },
-      data: { setAt: new Date() },
+      data: env ? { qaSetAt: new Date() } : { setAt: new Date() },
     });
     const active = await this.activeRun(project.id);
     if (active) void this.advance(active.id);
@@ -753,10 +766,15 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
   private async specCheck({ run, data }: Ctx): Promise<StepResult> {
     const spec = await this.specAt(run, data.sha!);
     if ('error' in spec) return { status: 'failed', detail: spec.error };
-    if (
+    const unchanged =
       run.project.deploySpec &&
-      stable(spec.deploy) === stable(run.project.deploySpec)
-    ) {
+      stable(spec.deploy) === stable(run.project.deploySpec);
+    // Stacks from before D41 have no QA secrets: apply once more, with the usual approval.
+    const addsQaSecrets =
+      (await this.prisma.projectSecret.count({
+        where: { projectId: run.projectId, qaAvailable: false },
+      })) > 0;
+    if (unchanged && !addsQaSecrets) {
       return {
         status: 'passed',
         detail: 'deploy spec unchanged',
@@ -766,7 +784,9 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     }
     return {
       status: 'passed',
-      detail: 'deploy spec changed: review the diff',
+      detail: unchanged
+        ? 'adds separate QA secrets: review the diff'
+        : 'deploy spec changed: review the diff',
       data: { spec: spec.deploy },
     };
   }
@@ -907,8 +927,8 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     for (const name of secretNames(data.spec!)) {
       await this.prisma.projectSecret.upsert({
         where: { projectId_name: { projectId: run.projectId, name } },
-        create: { projectId: run.projectId, name },
-        update: {},
+        create: { projectId: run.projectId, name, qaAvailable: true },
+        update: { qaAvailable: true },
       });
     }
     return {
@@ -1133,7 +1153,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
       where: { projectId: run.projectId },
     });
     const names = [
-      ...secrets.map((x) => x.name),
+      ...secrets.flatMap((x) => [x.name, `qa/${x.name}`]),
       ...(data.spec?.postgres ? ['qa/db-password', 'prod/db-password'] : []),
     ];
     const left = await this.cloud.remainingSecrets(slug, names);

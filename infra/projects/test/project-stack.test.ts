@@ -1,7 +1,9 @@
 import { App } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { deploySchema } from '@poof/manifest';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { QA_SECRET_UNSET } from '../lib/names.js';
 import { ProjectStack } from '../lib/project-stack.js';
 
 const env = { account: '111111111111', region: 'eu-north-1' };
@@ -29,11 +31,20 @@ describe('ProjectStack: web only (form-filler)', () => {
   });
 
   it('creates one secret per declared name, with a generated placeholder', () => {
-    t.resourceCountIs('AWS::SecretsManager::Secret', 1);
     t.hasResourceProperties('AWS::SecretsManager::Secret', {
       Name: 'poof-projects/dev/form-filler/ANTHROPIC_API_KEY',
       GenerateSecretString: Match.objectLike({ PasswordLength: 32 }),
     });
+  });
+
+  it('adds a QA secret per name, marked as not set in the way the host script checks', () => {
+    t.resourceCountIs('AWS::SecretsManager::Secret', 2);
+    t.hasResourceProperties('AWS::SecretsManager::Secret', {
+      Name: 'poof-projects/dev/form-filler/qa/ANTHROPIC_API_KEY',
+      SecretString: QA_SECRET_UNSET,
+    });
+    const lib = readFileSync(new URL('../../projects-host/lib.sh', import.meta.url), 'utf8');
+    expect(lib).toContain(`QA_SECRET_UNSET='${QA_SECRET_UNSET}'`);
   });
 
   it('gives QA and prod their own CloudFront address, routed by project header', () => {
@@ -101,7 +112,7 @@ describe('ProjectStack: web + Postgres', () => {
   const t = synth(withDb, 'notes');
 
   it('adds a Postgres password per environment', () => {
-    t.resourceCountIs('AWS::SecretsManager::Secret', 3);
+    t.resourceCountIs('AWS::SecretsManager::Secret', 4);
     for (const env of ['qa', 'prod']) {
       t.hasResourceProperties('AWS::SecretsManager::Secret', { Name: `poof-projects/dev/notes/${env}/db-password` });
     }

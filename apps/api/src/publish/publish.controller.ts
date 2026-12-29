@@ -12,7 +12,11 @@ import {
 import { z } from 'zod';
 import { PublishService } from './publish.service.js';
 
-const secretSchema = z.object({ value: z.string().min(1).max(8192) });
+/** Without `env` the value is shared by QA and prod; `qa` sets a value only QA uses (D41). */
+const secretSchema = z.object({
+  value: z.string().min(1).max(8192),
+  env: z.literal('qa').optional(),
+});
 const rollbackSchema = z.object({
   env: z.enum(['qa', 'prod']),
   releaseId: z.uuid(),
@@ -57,7 +61,8 @@ export class PublishController {
   ) {
     if (!SECRET_NAME.test(name))
       throw new BadRequestException('Invalid secret name');
-    return this.publish.setSecret(slug, name, secretSchema.parse(body).value);
+    const { value, env } = secretSchema.parse(body);
+    return this.publish.setSecret(slug, name, value, env);
   }
 
   @Post('publish-runs/:id/approve')
