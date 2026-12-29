@@ -6,6 +6,7 @@ import { sh } from './exec.js';
 import { openPullRequest } from './github.js';
 import { getAgent, newOutcome } from './agents/index.js';
 import { PROOF_INSTRUCTIONS, prove } from './prove.js';
+import { REPLAY_FILE, REPLAY_INSTRUCTIONS, replay } from './replay.js';
 import { getCredential } from './secrets.js';
 import { detectVerifyCommand, installCommand } from './verify.js';
 
@@ -80,15 +81,19 @@ export async function* implement(inv: ImplementInvocation): AsyncGenerator<RunEv
       if (install.code !== 0) yield event({ type: 'error', message: `install failed (continuing):\n${clip(install.output, 2000)}` });
     }
 
+    // The agent's replay file is for the clip only; it must not end up in the pull request.
+    if (inv.requireProof) await sh(`echo '/${REPLAY_FILE}' >> .git/info/exclude`, { cwd, secrets });
+
     yield event({ type: 'status', step: 'implementing' });
     const agent = newOutcome();
     const contextNote = inv.context ? `\n\nContext from Poof:\n\`\`\`json\n${JSON.stringify(inv.context, null, 2)}\n\`\`\`` : '';
-    const instructions = inv.requireProof ? `${INSTRUCTIONS}\n${PROOF_INSTRUCTIONS}` : INSTRUCTIONS;
+    const instructions = inv.requireProof ? `${INSTRUCTIONS}\n${PROOF_INSTRUCTIONS}\n${REPLAY_INSTRUCTIONS}` : INSTRUCTIONS;
     yield* agentImpl.run({ prompt: `${inv.prompt}${contextNote}`, cwd, credential, instructions, limits, outcome: agent });
     if (!agent.ok) return yield fail(`The agent did not finish successfully.${agent.summary ? `\n${agent.summary}` : ''}`);
 
     let verifyOk: boolean | undefined;
     let provenBy: string | undefined;
+    let testFiles: string[] = [];
     for (let attempt = 1; verify || inv.requireProof; attempt++) {
       let problem: string | null = null;
       // Finding nothing to fix is a valid answer, even in a repo whose own checks already fail.
@@ -105,7 +110,7 @@ export async function* implement(inv: ImplementInvocation): AsyncGenerator<RunEv
         const proof = await prove({ cwd, summary: agent.summary, secrets });
         if (!proof) break;
         yield event({ type: 'proof', ...proof, fixedOutput: clip(proof.fixedOutput), oldOutput: clip(proof.oldOutput), attempt });
-        if (proof.ok) provenBy = proof.command;
+        if (proof.ok) [provenBy, testFiles] = [proof.command, proof.files];
         else problem = `Your regression test doesn't prove the fix: ${proof.reason}\n\nOutput with the fix:\n\`\`\`\n${clip(proof.fixedOutput, 3000)}\n\`\`\`\n\nOutput on the old code:\n\`\`\`\n${clip(proof.oldOutput, 3000)}\n\`\`\``;
       }
       if (!problem) break;
@@ -125,6 +130,11 @@ export async function* implement(inv: ImplementInvocation): AsyncGenerator<RunEv
         outcome: agent,
       });
       if (inv.requireProof && !agent.ok) return yield fail(`No PR was opened: the agent stopped before proving the fix.\n${agent.summary}`, agent.costUsd);
+    }
+
+    if (provenBy) {
+      yield event({ type: 'status', step: 'recording', detail: 'the error on the old code, then the same steps with the fix' });
+      yield* replay({ cwd, secrets, testFiles });
     }
 
     const status = await sh('git add -A && git status --porcelain', { cwd, secrets });

@@ -58,25 +58,49 @@ const NOT_THE_BUG =
 const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 /**
- * Runs the agent's regression test on the fix, on the old code, and on the fix again (so a flaky
- * test doesn't pass as proof). Leaves the working tree as it found it, minus files the test
- * created. Returns null when the agent changed nothing.
+ * The two versions of the code: the working tree holds the fix, and `toOld()` takes it away but
+ * keeps the test and package files. `restore()` brings the fix back and removes untracked files.
+ * Null when nothing changed.
  */
-export async function prove(o: { cwd: string; summary: string; secrets: string[]; timeoutMs?: number }): Promise<Proof | null> {
-  const opts = { cwd: o.cwd, secrets: o.secrets };
+export async function versions(o: { cwd: string; secrets: string[]; testFiles: string[] }) {
   const git = async (args: string) => {
-    const r = await sh(`git ${args}`, opts);
+    const r = await sh(`git ${args}`, { cwd: o.cwd, secrets: o.secrets });
     if (r.code !== 0) throw new Error(`git ${args.split(' ')[0]} failed: ${r.output.slice(0, 500)}`);
     return r.output;
   };
-
   await git('add -A');
   const fields = (await git('diff --cached --name-status --no-renames -z HEAD')).split('\0').filter(Boolean);
   const changed: Array<{ added: boolean; path: string }> = [];
   for (let i = 0; i + 1 < fields.length; i += 2) changed.push({ added: fields[i] === 'A', path: fields[i + 1] });
   if (!changed.length) return null;
 
+  const fix = changed.filter((c) => !o.testFiles.includes(c.path) && !isTestFile(c.path));
+  const tree = (await git('write-tree')).trim();
+  return {
+    changed,
+    fix,
+    // Everything worth keeping is in the tree, so what is untracked afterwards came from a run.
+    restore: () => git(`read-tree --reset -u ${tree} && git clean -fdq`),
+    toOld: async () => {
+      const existed = fix.filter((c) => !c.added).map((c) => quote(c.path));
+      const added = fix.filter((c) => c.added).map((c) => quote(c.path));
+      if (existed.length) await git(`checkout -q HEAD -- ${existed.join(' ')}`);
+      if (added.length) await git(`rm -q -f -- ${added.join(' ')}`);
+    },
+  };
+}
+
+/**
+ * Runs the agent's regression test on the fix, on the old code, and on the fix again (so a flaky
+ * test doesn't pass as proof). Leaves the working tree as it found it, minus files the test
+ * created. Returns null when the agent changed nothing.
+ */
+export async function prove(o: { cwd: string; summary: string; secrets: string[]; timeoutMs?: number }): Promise<Proof | null> {
   const test = parseTest(o.summary);
+  const code = await versions({ cwd: o.cwd, secrets: o.secrets, testFiles: test?.files ?? [] });
+  if (!code) return null;
+  const { changed, fix, restore } = code;
+
   const proof: Proof = { ok: false, reason: '', command: test?.command ?? '', files: test?.files ?? [], fixedOutput: '', oldOutput: '' };
   const no = (reason: string): Proof => ({ ...proof, reason });
   if (!test) return no('the summary has no "## Regression test" section with a command and files.');
@@ -84,13 +108,9 @@ export async function prove(o: { cwd: string; summary: string; secrets: string[]
   const paths = new Set(changed.map((c) => c.path));
   const missing = test.files.filter((f) => !paths.has(f));
   if (missing.length) return no(`these test files aren't part of the change: ${missing.join(', ')}.`);
-  const fix = changed.filter((c) => !test.files.includes(c.path) && !isTestFile(c.path));
   if (!fix.length) return no('the change has only tests and package files, so there is no fix to take away.');
 
-  const tree = (await git('write-tree')).trim();
-  const run = () => sh(test.command, { ...opts, timeoutMs: o.timeoutMs ?? TIMEOUT_MS });
-  // Everything worth keeping is in the tree, so what is untracked afterwards came from the test.
-  const restore = () => git(`read-tree --reset -u ${tree} && git clean -fdq`);
+  const run = () => sh(test.command, { cwd: o.cwd, secrets: o.secrets, timeoutMs: o.timeoutMs ?? TIMEOUT_MS });
 
   try {
     const fixed = await run();
@@ -99,10 +119,7 @@ export async function prove(o: { cwd: string; summary: string; secrets: string[]
     if (fixed.code !== 0) return no('the test fails with the fix.');
     await restore();
 
-    const existed = fix.filter((c) => !c.added).map((c) => quote(c.path));
-    const added = fix.filter((c) => c.added).map((c) => quote(c.path));
-    if (existed.length) await git(`checkout -q HEAD -- ${existed.join(' ')}`);
-    if (added.length) await git(`rm -q -f -- ${added.join(' ')}`);
+    await code.toOld();
     const old = await run();
     proof.oldOutput = old.output;
     if (old.timedOut) return no('the test took too long on the old code.');

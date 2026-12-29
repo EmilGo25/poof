@@ -44,7 +44,12 @@ const fakeWorker = {
     invocations.push(inv as ImplementInvocation);
     const proof = { type: 'proof' as const, command: 'node --test a.test.js', files: ['a.test.js'], fixedOutput: 'pass', oldOutput: 'TypeError' };
     yield toSse(event({ ...proof, ok: false, reason: 'the test also passes on the old code', attempt: 1 }));
-    if (outcome === 'pr_opened') yield toSse(event({ ...proof, ok: true, reason: '', attempt: 2 }));
+    if (outcome === 'pr_opened') {
+      yield toSse(event({ ...proof, ok: true, reason: '', attempt: 2 }));
+      const clip = { type: 'clip' as const, mime: 'video/webm' as const };
+      yield toSse(event({ ...clip, version: 'old', data: Buffer.from('old-video').toString('base64'), problems: ['POST /cart → 500'] }));
+      yield toSse(event({ ...clip, version: 'fixed', data: Buffer.from('fixed-video').toString('base64'), problems: [] }));
+    } else yield toSse(event({ type: 'no_clip', reason: 'nothing to show in a browser' }));
     yield toSse(
       event({
         type: 'phase_result',
@@ -167,6 +172,18 @@ describe('Incidents (e2e)', () => {
     await post(`/incidents/${id}/fix`).expect(200);
     const review = await until(id, 'review');
     expect(review).toMatchObject({ attemptCount: 2, costUsd: 1, attempts: [{ proof: { ok: true, oldOutput: 'TypeError' } }, {}] });
+    expect(review.attempts[0]).toMatchObject({
+      clips: [{ version: 'old', problems: ['POST /cart → 500'] }, { version: 'fixed', problems: [] }],
+      noClip: null,
+    });
+    expect(review.attempts[1]).toMatchObject({ clips: [], noClip: 'nothing to show in a browser' });
+    const clip = await get(`/runs/${review.attempts[0].id}/clips/old`).expect(200).expect('Content-Type', 'video/webm');
+    expect(clip.body.toString()).toBe('old-video');
+    await get(`/runs/${review.attempts[1].id}/clips/old`).expect(404);
+    await request(app.getHttpServer()).get(`/runs/${review.attempts[0].id}/clips/old`).expect(401);
+    // The recording itself stays out of the event log.
+    const events = await prisma.runEvent.findMany({ where: { runId: review.attempts[0].id, type: 'clip' } });
+    expect(events.map((e) => (e.payload as { data: string }).data)).toEqual(['', '']);
     expect(invocations[1].context).toMatchObject({ earlierAttempts: [{ result: 'failed' }] });
     await post(`/incidents/${id}/fix`).expect(409);
     const other = (await list()).find((i) => i.errorType === 'ContainerExited')!;

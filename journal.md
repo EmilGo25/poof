@@ -442,3 +442,12 @@ Implementation decisions made while building phase 0:
 - Ordinary change runs are unchanged: they still open a PR when checks fail, marked as failing.
 - A command that times out now takes everything it started down with it.
 - Known limit: a fix that only updates a dependency can't be proven.
+
+### Clips of production errors (D42) (2026-12-29)
+- Decided by the owner: the incident page shows a clip of the error, made by replaying the bug, not by recording visitors.
+- Built: after a fix is proven, the worker replays the error in a headless browser on the old code and on the fix, and records both. The incident page and the review show them side by side. If recording fails there's a screenshot, and if nothing can be shown, the reason.
+- The clip exists only once a fix is proven, because the replay needs the agent to understand the bug and needs both versions of the code.
+- The agent describes the steps as data and the worker plays them, so the PR contains no replay code. The browser can reach only the app.
+- Clips are stored in Postgres: they're small (tens of KB in the test), and this needs no new AWS permissions. Move them to S3 if the database grows.
+- Headless Chromium grows the worker image from about 325 MB to 580 MB compressed; AgentCore allows at least 2 GB.
+- Not tried yet: a real Claude Code run writing its own replay.

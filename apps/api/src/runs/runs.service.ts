@@ -8,7 +8,7 @@ import {
   OnApplicationBootstrap,
   OnModuleDestroy,
 } from '@nestjs/common';
-import { createSseParser, event, type RunEvent, type RunEventInput, type WorkerInvocation } from '@poof/events';
+import { createSseParser, event, type RunEvent, type RunEventInput, type WorkerInvocation, MAX_CLIP_BYTES } from '@poof/events';
 import type { PoofManifest } from '@poof/manifest';
 import { Subject, filter, type Observable } from 'rxjs';
 import { ConnectionsService } from '../agents/connections.service.js';
@@ -98,6 +98,12 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
   async events(runId: string): Promise<StreamItem[]> {
     const rows = await this.prisma.runEvent.findMany({ where: { runId }, orderBy: { seq: 'asc' } });
     return rows.map((r) => ({ runId, seq: r.seq, event: r.payload as unknown as RunEvent }));
+  }
+
+  async clip(runId: string, version: string) {
+    const clip = await this.prisma.runClip.findUnique({ where: { runId_version: { runId, version } } });
+    if (!clip) throw new NotFoundException();
+    return clip;
   }
 
   live(runId: string): Observable<StreamItem> {
@@ -302,6 +308,13 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   async record(runId: string, e: RunEvent): Promise<void> {
+    if (e.type === 'clip') {
+      const clip = { mime: e.mime, data: Buffer.from(e.data, 'base64') };
+      if (clip.data.length > MAX_CLIP_BYTES) return;
+      const key = { runId, version: e.version };
+      await this.prisma.runClip.upsert({ where: { runId_version: key }, create: { ...key, ...clip }, update: clip });
+      e = { ...e, data: '' }; // the run page loads it separately
+    }
     const seq = await this.nextSeq(runId);
     await this.prisma.runEvent.create({
       data: { runId, seq, type: e.type, payload: e as unknown as Prisma.InputJsonValue, ts: new Date(e.ts) },

@@ -154,7 +154,8 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
   async get(id: string) {
     const incident = await this.find(id);
     const releases = await this.releases([incident]);
-    const proofs = await this.proofs(incident.runs.map((r) => r.id));
+    const runIds = incident.runs.map((r) => r.id);
+    const [proofs, clips] = await Promise.all([this.proofs(runIds), this.clips(runIds)]);
     return {
       ...this.view(incident, releases),
       excerpt: incident.excerpt,
@@ -170,6 +171,8 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
         createdAt: r.createdAt,
         mergedAt: r.mergedAt,
         proof: proofs.get(r.id) ?? null,
+        clips: clips.filter((c) => c.runId === r.id).flatMap(({ e }) => (e.type === 'clip' ? [{ version: e.version, problems: e.problems }] : [])),
+        noClip: clips.flatMap(({ runId, e }) => (runId === r.id && e.type === 'no_clip' ? [e.reason] : [])).at(-1) ?? null,
         release: releases.get(r.id) ?? null,
       })),
     };
@@ -257,6 +260,12 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
   private async proofs(runIds: string[]): Promise<Map<string, Extract<RunEvent, { type: 'proof' }>>> {
     const rows = await this.prisma.runEvent.findMany({ where: { runId: { in: runIds }, type: 'proof' }, orderBy: { seq: 'asc' } });
     return new Map(rows.map((r) => [r.runId, r.payload as unknown as Extract<RunEvent, { type: 'proof' }>]));
+  }
+
+  /** Which recordings each run has, or why it has none (D42). */
+  private async clips(runIds: string[]): Promise<Array<{ runId: string; e: RunEvent }>> {
+    const rows = await this.prisma.runEvent.findMany({ where: { runId: { in: runIds }, type: { in: ['clip', 'no_clip'] } }, orderBy: { seq: 'asc' } });
+    return rows.map((r) => ({ runId: r.runId, e: r.payload as unknown as RunEvent }));
   }
 
   /** For each merged fix, the release run that carries it: the first to reach prod, else the latest. */

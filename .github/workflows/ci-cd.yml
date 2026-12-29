@@ -46,6 +46,8 @@ jobs:
       - run: npm run typecheck
       - name: Lint
         run: npm run lint -w @poof/api -w @poof/shell
+      - name: Browser for the worker's recording test
+        run: npx playwright-core install --with-deps --only-shell chromium
       - name: Unit tests
         run: npm test
       - name: API e2e tests

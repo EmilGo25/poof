@@ -62,6 +62,9 @@ export type WorkerInvocation = z.infer<typeof workerInvocationSchema>;
 export type ImplementInvocation = z.infer<typeof implementInvocationSchema>;
 export type CheckInvocation = z.infer<typeof checkInvocationSchema>;
 
+/** Two clips fit in the worker's response stream with room to spare. */
+export const MAX_CLIP_BYTES = 3_000_000;
+
 const base = { ts: z.string() };
 
 export const runEventSchema = z.discriminatedUnion('type', [
@@ -94,6 +97,22 @@ export const runEventSchema = z.discriminatedUnion('type', [
     oldOutput: z.string(),
     attempt: z.number().int(),
   }),
+  /**
+   * A recording of the error being replayed in a browser, on the old code and on the fix (D42).
+   * The API stores `data` on its own and drops it from the event.
+   */
+  z.object({
+    ...base,
+    type: z.literal('clip'),
+    version: z.enum(['old', 'fixed']),
+    mime: z.enum(['video/webm', 'image/jpeg']),
+    /** Base64; at most MAX_CLIP_BYTES before encoding. */
+    data: z.string(),
+    /** What went wrong on screen, e.g. "POST /api/cart → 500". Empty when nothing did. */
+    problems: z.array(z.string()),
+  }),
+  /** Why there is no clip. Never fails the run. */
+  z.object({ ...base, type: z.literal('no_clip'), reason: z.string() }),
   /** Terminal event of a phase. */
   z.object({
     ...base,

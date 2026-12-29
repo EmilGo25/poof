@@ -62,6 +62,7 @@ export function sh(
 export function childEnv(extra?: NodeJS.ProcessEnv, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: '0', CI: '1', ...extra };
   delete env.NODE_ENV;
+  delete env.PLAYWRIGHT_BROWSERS_PATH; // the worker's own browser, not the project's
   // The repo's scripts and every dependency's install script run here. They must not inherit
   // the runtime role's AWS credentials (which can read Poof's secrets) or any other token.
   for (const k of Object.keys(env)) if (isCredentialVar(k)) delete env[k];
