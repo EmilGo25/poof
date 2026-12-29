@@ -211,6 +211,7 @@ describe('Publish (e2e)', () => {
         repoPath: 'owner/shop',
         defaultBranch: 'main',
         manifest: { name: 'shop' },
+        environments: { create: [{ name: 'prod', port: 3970 }, { name: 'qa', port: 3971 }] },
       },
     });
     cookie = `${SESSION_COOKIE}=${await app.get(SessionService).create({ githubUserId: 1, githubLogin: 'owner' })}`;
@@ -362,6 +363,14 @@ describe('Publish (e2e)', () => {
         .map((x: { env: string; status: string }) => `${x.env}:${x.status}`)
         .sort(),
     ).toEqual(['prod:live', 'qa:live']);
+    // The gateway's project list now links both envs to AWS instead of localhost.
+    const listed = (await http().get('/projects').set('Cookie', cookie).expect(200)).body.find(
+      (p: { slug: string }) => p.slug === 'shop',
+    );
+    expect(listed.environments).toEqual([
+      { name: 'prod', port: 3970, url: siteUrl, up: true, hosted: true },
+      { name: 'qa', port: 3971, url: siteUrl, up: true, hosted: true },
+    ]);
     // The secret value is never stored by Poof.
     const dump =
       JSON.stringify(

@@ -26,7 +26,10 @@ export class ProjectsService {
 
   async list() {
     const projects = await this.prisma.project.findMany({
-      include: { environments: { orderBy: { port: 'asc' } } },
+      include: {
+        environments: { orderBy: { port: 'asc' } },
+        releases: { where: { status: 'live' }, select: { env: true } },
+      },
       orderBy: { createdAt: 'asc' },
     });
     return Promise.all(
@@ -41,12 +44,14 @@ export class ProjectsService {
         manifestErrors: p.manifestErrors,
         publish: { state: p.publishState, qaUrl: p.qaUrl, prodUrl: p.prodUrl },
         environments: await Promise.all(
-          p.environments.map(async (e) => ({
-            name: e.name,
-            port: e.port,
-            url: `http://localhost:${e.port}`,
-            up: await isPortOpen(e.port),
-          })),
+          p.environments.map(async (e) => {
+            // Once Publish has a live release in this env, link to it on AWS instead of localhost.
+            const hostedUrl = e.name === 'prod' ? p.prodUrl : e.name === 'qa' ? p.qaUrl : null;
+            const hosted = !!hostedUrl && p.releases.some((r) => r.env === e.name);
+            return hosted
+              ? { name: e.name, port: e.port, url: hostedUrl, up: true, hosted: true }
+              : { name: e.name, port: e.port, url: `http://localhost:${e.port}`, up: await isPortOpen(e.port), hosted: false };
+          }),
         ),
       })),
     );
