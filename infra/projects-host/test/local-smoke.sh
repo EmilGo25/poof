@@ -12,7 +12,7 @@ cleanup() {
 }
 [ -n "${KEEP:-}" ] || trap cleanup EXIT
 cleanup
-rm -rf "$W/state" "$W/backups"
+rm -rf "$W/state" "$W/backups" "$W/health-events"
 
 mkdir -p "$W/params/demo" "$W/params/platform" "$W/secrets/demo/qa" "$W/secrets/demo/prod" "$W/secrets/platform" "$W/app"
 echo "origin-test-secret" > "$W/secrets/platform/origin-secret"
@@ -81,6 +81,14 @@ docker exec "$app" rm /www/health
 run heal.sh; run heal.sh; run heal.sh | tail -1
 docker exec "$app" test -f /www/health 2>/dev/null && fail "unexpected" || true
 [ "$(cat "$W/state/projects/demo/qa/heal-failures")" = 0 ] && pass "heal restarted after 3 failed checks" || fail "heal counter: $(cat "$W/state/projects/demo/qa/heal-failures")"
+
+grep -q HealthCheckFailed "$W/health-events" && pass "failed health checks reported" || fail "no health event"
+papp="$(docker ps --filter label=poof.project=demo --filter label=poof.env=prod --filter label=poof.role=app --format '{{.Names}}')"
+run heal.sh; grep -q ContainerExited "$W/health-events" && fail "exit reported without one" || true
+# A crash: kill the process from outside (`docker kill` would count as a manual stop).
+docker run --rm --privileged --pid=host busybox:1.37 kill -9 "$(docker inspect -f '{{.State.Pid}}' "$papp")"
+sleep 3; run heal.sh; run heal.sh
+[ "$(grep -c ContainerExited "$W/health-events")" = 1 ] && pass "an exited app is reported once" || fail "exit events: $(cat "$W/health-events")"
 
 docker restart poof-proj-caddy >/dev/null; sleep 2
 [ "$(body demo.prod)" = v2 ] && pass "routes survive a Caddy restart" || fail "after caddy restart"
