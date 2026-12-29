@@ -555,4 +555,58 @@ describe('Publish (e2e)', () => {
     // Nothing left to remove, and no release on merge for an unpublished project.
     await http().post('/projects/shop/unpublish').set('Cookie', cookie).send({ confirm: 'shop' }).expect(409);
   });
+
+  it('unpublishes a partly deployed app: cancels the run waiting on the owner and uses its applied spec', async () => {
+    // Like prompt-craft-arena: Apply ran and the image built, but the run waits at Secrets and
+    // the project has no recorded spec yet.
+    const project = await prisma.project.create({
+      data: { slug: 'arena', name: 'arena', repoPath: 'owner/arena', defaultBranch: 'main', publishState: 'publishing' },
+    });
+    const spec = { services: [{ name: 'web', port: 3000, health: '/', memory: 512, env: {}, secrets: ['OPENAI_API_KEY'], dockerfile: 'Dockerfile', context: '.', public: true }] };
+    const waiting = await prisma.run.create({
+      data: {
+        projectId: project.id,
+        kind: 'publish',
+        prompt: 'Publish arena',
+        origin: 'publish',
+        branch: 'poof/publish-arena',
+        state: 'waiting',
+        data: { spec, sha: SHA1, tag: 'abc1234-00000000' },
+        stages: {
+          create: [
+            { key: 'apply', position: 0, status: 'passed', startedAt: new Date(), endedAt: new Date() },
+            { key: 'build', position: 1, status: 'passed', startedAt: new Date(), endedAt: new Date() },
+            { key: 'secrets', position: 2, status: 'waiting', startedAt: new Date() },
+            { key: 'release_qa', position: 3 },
+          ],
+        },
+      },
+    });
+    const ov = async () => (await http().get('/projects/arena/publish').set('Cookie', cookie).expect(200)).body;
+    expect((await ov()).unpublish).toEqual({ deployed: true, possible: true, reason: null });
+
+    const { body: run } = await http()
+      .post('/projects/arena/unpublish')
+      .set('Cookie', cookie)
+      .send({ confirm: 'arena' })
+      .expect(201);
+    const done = await waitFor(ov, (o) => o.runs[0]?.id === run.id && o.runs[0].state === 'live');
+    expect(done.runs[0].stages.map((x: { status: string }) => x.status)).toEqual(['passed', 'passed', 'passed', 'passed']);
+    const destroy = [...jobs.values()].filter((j) => j.kind === 'apply:destroy').at(-1)!;
+    expect(JSON.parse(uploads.get((destroy.args as { specKey: string }).specKey)!)).toMatchObject({ name: 'arena', deploy: spec });
+
+    // The waiting run is cancelled for good.
+    const cancelled = done.runs.find((r: { id: string }) => r.id === waiting.id);
+    expect(cancelled.state).toBe('failed');
+    expect(cancelled.stages.find((x: { key: string }) => x.key === 'secrets').detail).toMatch(/cancelled/);
+    await http().post(`/publish-runs/${waiting.id}/retry`).set('Cookie', cookie).expect(409);
+    expect(done.project.publishState).toBe('unpublished');
+  });
+
+  it('refuses to unpublish an app with nothing in AWS', async () => {
+    await prisma.project.create({ data: { slug: 'fresh', name: 'fresh', repoPath: 'owner/fresh', defaultBranch: 'main' } });
+    const o = (await http().get('/projects/fresh/publish').set('Cookie', cookie).expect(200)).body;
+    expect(o.unpublish).toMatchObject({ deployed: false, possible: false });
+    await http().post('/projects/fresh/unpublish').set('Cookie', cookie).send({ confirm: 'fresh' }).expect(409);
+  });
 });

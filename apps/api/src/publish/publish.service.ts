@@ -76,6 +76,8 @@ interface RunData {
 }
 
 const PUBLISHABLE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+/** The detail of a stage ended by an unpublish. */
+const CANCELLED = 'cancelled: the app was unpublished';
 const OUTPUT_LIMIT = 20_000;
 const tail = (s: string, n = OUTPUT_LIMIT) =>
   s.length > n ? `…\n${s.slice(-n)}` : s;
@@ -176,6 +178,8 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         releasedSha: project.releasedSha,
         deploySpec: project.deploySpec,
       },
+      // Without the spec: the page only needs to know whether and why.
+      unpublish: await this.unpublishCheck(project).then(({ deployed, possible, reason }) => ({ deployed, possible, reason })),
       secrets: secrets.map((s) => ({
         name: s.name,
         set: !!s.setAt,
@@ -268,17 +272,89 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
       throw new BadRequestException(`Type "${project.slug}" to confirm`);
     if (!PUBLISHABLE.test(project.slug))
       throw new BadRequestException('invalid project name');
-    if (!project.deploySpec)
-      throw new ConflictException('This project has no AWS stack to remove');
-    await this.requireIdle(project.id);
+    const check = await this.unpublishCheck(project);
+    if (!check.possible) throw new ConflictException(check.reason);
+    // A run waiting on the owner (approval, secrets, promote) is cancelled: the app is going away.
+    const active = await this.activeRun(project.id);
+    if (active) await this.cancel(active.id);
     const run = await this.createRun(
       project.id,
       'unpublish',
       `Unpublish ${project.name}`,
-      { spec: project.deploySpec as unknown as DeploySpec },
+      { spec: check.spec! },
     );
     void this.advance(run.id);
     return run;
+  }
+
+  /**
+   * Whether the project can be unpublished, and with which spec. Covers partly deployed apps:
+   * the spec is the applied one, or else the one from the last run that started Apply (a stack
+   * may exist even when Apply failed). A run waiting on the owner doesn't block; one with a
+   * stage running in AWS does, until that stage ends.
+   */
+  private async unpublishCheck(project: { id: string; deploySpec: unknown }): Promise<{
+    /** Something was deployed to AWS (the page shows the Unpublish card). */
+    deployed: boolean;
+    possible: boolean;
+    reason: string | null;
+    spec?: DeploySpec;
+  }> {
+    let spec = project.deploySpec as DeploySpec | null;
+    if (!spec) {
+      // Only runs since the last completed unpublish: anything before it is already gone.
+      const lastUnpublish = await this.prisma.run.findFirst({
+        where: { projectId: project.id, kind: 'unpublish', state: 'live' },
+        orderBy: { createdAt: 'desc' },
+      });
+      const applied = await this.prisma.run.findFirst({
+        where: {
+          projectId: project.id,
+          kind: { in: ['publish', 'release'] },
+          stages: { some: { key: 'apply', startedAt: { not: null } } },
+          ...(lastUnpublish ? { createdAt: { gt: lastUnpublish.createdAt } } : {}),
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      spec = (applied?.data as RunData | null)?.spec ?? null;
+    }
+    if (!spec)
+      return { deployed: false, possible: false, reason: 'Nothing was deployed to AWS yet' };
+    const active = await this.activeRun(project.id);
+    if (active?.state === 'running')
+      return {
+        deployed: true,
+        possible: false,
+        reason: 'A stage is running in AWS; unpublish once it finishes or fails',
+      };
+    return { deployed: true, possible: true, reason: null, spec };
+  }
+
+  /** Ends a run that waits on the owner. Its waiting stage fails as cancelled and can't be retried. */
+  private async cancel(runId: string): Promise<void> {
+    // Take the run's lock, or a tick advancing it could write "waiting" back over the cancel.
+    for (let i = 0; this.busy.has(runId) && i < 100; i++)
+      await new Promise((r) => setTimeout(r, 50));
+    if (this.busy.has(runId))
+      throw new ConflictException('The waiting run is busy; try again in a moment');
+    this.busy.add(runId);
+    try {
+      const stages = await this.prisma.runStage.findMany({ where: { runId } });
+      const cur = currentStage(stages);
+      if (cur && cur.status === 'waiting') {
+        await this.prisma.runStage.update({
+          where: { id: cur.id },
+          data: { status: 'failed', detail: CANCELLED, endedAt: new Date() },
+        });
+        await this.prisma.approval.updateMany({
+          where: { runId, status: 'pending' },
+          data: { status: 'rejected', decidedAt: new Date() },
+        });
+      }
+      await this.finish(runId);
+    } finally {
+      this.busy.delete(runId);
+    }
   }
 
   /** Approves whichever gate the run waits at: the publish approval or the promotion. */
@@ -322,6 +398,8 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
       throw new ConflictException('Only a failed run can be retried');
     if (cur.key === 'approval' || cur.key === 'promote')
       throw new ConflictException('A rejected run is final; start a new one');
+    if (cur.detail === CANCELLED)
+      throw new ConflictException('This run was cancelled by an unpublish; publish again instead');
     await this.prisma.runStage.update({
       where: { id: cur.id },
       data: {

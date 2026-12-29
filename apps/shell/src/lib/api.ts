@@ -137,6 +137,8 @@ export interface PublishOverview {
     releasedSha: string | null;
     deploySpec: Record<string, unknown> | null;
   };
+  /** Unpublish applies once anything reached AWS; a stage running in AWS blocks it for now. */
+  unpublish: { deployed: boolean; possible: boolean; reason: string | null };
   secrets: Array<{ name: string; set: boolean; setAt: string | null }>;
   releases: Release[];
   runs: PublishRun[];

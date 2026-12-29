@@ -413,3 +413,11 @@ Implementation decisions made while building phase 0:
 - Poof's API gained one permission: reading the projects' log group.
 - Found: prod apps released before D38 don't ship logs to CloudWatch yet. Each one starts at its next prod release.
 - Not yet: notifications for new incidents, proof that the test fails without the fix, QA before the merge, automatic rollback, and automatic starts.
+
+### Unpublish for partly deployed apps (2026-12-29)
+- prompt-craft-arena couldn't be unpublished. Its stack existed and its image was built, but its publish run was waiting at the Secrets gate, and unpublish refused while any run was active. The page also only offered Unpublish once the project had a recorded spec, which Apply sets only on success.
+- Unpublish now:
+  - **cancels a run that waits on the owner** (approval, secrets, promote). Its waiting stage fails as "cancelled: the app was unpublished", Retry refuses it, and the cancel takes the run's in-process lock so a tick can't write "waiting" back over it;
+  - **falls back to the spec of the last run that started Apply,** counting only runs since the last completed unpublish;
+  - **still waits while a stage is running in AWS.**
+- The overview returns `unpublish: {deployed, possible, reason}`, and the card shows a disabled button with the reason when needed. e2e covers the prompt-craft-arena case and an app with nothing in AWS.

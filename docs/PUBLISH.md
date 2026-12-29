@@ -363,6 +363,11 @@ sequenceDiagram
   E->>E: project → not published; live releases → superseded; secret rows deleted
 ```
 
+- **Partly deployed apps** can be unpublished too:
+  - **A run waiting on you** (at approval, secrets or promote) doesn't block it. The page warns that the run will be cancelled, and the unpublish ends it: its waiting stage fails as cancelled and can't be retried.
+  - **When Poof never recorded a spec,** because Apply failed part-way or the run never got past Secrets, the unpublish uses the spec of the last run that started Apply.
+  - **While a stage is running in AWS,** unpublish waits until that stage finishes or fails; the page says why.
+  - **An app with nothing in AWS** has nothing to unpublish.
 - **Why this order:**
   - deleting the stack first removes CloudFront, so users and the site check stop reaching the app before anything on the host changes;
   - the final backup then captures the last writes;
