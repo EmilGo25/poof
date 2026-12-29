@@ -433,3 +433,16 @@ Implementation decisions made while building phase 0:
 - Built: the project stack has a second secret per name for QA, the Publish page has a "QA only" field under each secret, and the projects host uses the QA value once it's set. Until then QA keeps using the shared value, so nothing changes for existing apps.
 - An unset QA secret holds a fixed marker instead of a random placeholder, so the host can tell the two apart. If the host can't read a QA secret for any other reason, the release stops instead of falling back to the prod key.
 - Apps published earlier get their QA secrets with their next release, which asks for one extra approval of the AWS changes.
+
+### Apps on Lambda, with the projects host as the option (D42) (2026-12-29)
+- Decided with the owner: published apps scale to zero by default, and always-on EC2 is the opt-in, because most apps go unused for days. form-filler moves first, then gets its saves in S3.
+- `runtime: lambda | ec2` in the `deploy:` spec. A spec without it means `ec2` and isn't rewritten, so no published app changes or needs a new approval. The proposal agent picks `lambda` for new apps unless the app needs the host.
+- Built on Lambda Web Functions, not ordinary functions with a web adapter: the app stays an ordinary Node.js server. Python apps (transcriptor) would need the adapter; not built.
+- The build job makes the package from the app's own image, so a repo needs only a Dockerfile for both runtimes.
+- A release first goes to a second endpoint (`next`) for a health check, because Lambda calls a revision active even when its app crashes at start.
+- Poof's API creates revisions and moves traffic itself. Doing it through CloudFormation would need no new rights for the API, but would make each release and rollback take minutes.
+- **New permissions, the part to review:** the CloudFormation role for project stacks can now create IAM roles. It's limited to `poof-proj-*` names, to Lambda, and to roles that carry a permissions boundary: read project secrets and write their logs, nothing else. Poof's API can pass those roles to Lambda and release to project functions.
+- The visitor's address: Lambda needs its own name in `Host`, which would break apps that build links or redirects from it. A CloudFront function shared by all apps passes the real one on, and the startup shim puts it back.
+- Tested without AWS: form-filler's real image, packed (72 MB, 27 MB zipped) and run in AWS's Lambda Node.js 24 image with a read-only code folder, as a non-root user. It listened after about 0.2 s, and login, health and the signed-out checks behaved as in the container.
+- To verify on the first real release: CloudFormation creating a function right after its role, the exact permissions the new resource types need, and the start time on Lambda.
+- Not yet: the S3 bucket block, Lambda logs on the errors dashboard, clearing an app's old containers from the host after it moved, and pruning old packages.

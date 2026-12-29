@@ -214,6 +214,8 @@ model Release {
   imageTag  String
   sha       String
   runId     String?
+  /// lambda | ec2: what it was built for and ran on (D42)
+  runtime   String   @default("ec2")
   /// live | superseded | failed
   status    String
   createdAt DateTime @default(now())

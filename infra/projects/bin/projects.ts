@@ -24,6 +24,7 @@ new ProjectStack(app, projectStackName(stage, project), {
   stage,
   project,
   spec: parsed.manifest.deploy,
+  serving: parsed.manifest.serving,
   env: { account: process.env.POOF_AWS_ACCOUNT ?? process.env.CDK_DEFAULT_ACCOUNT, region: REGION },
   description: `Poof published project ${project} (${stage}), from its poof.yaml deploy spec (D37)`,
 });

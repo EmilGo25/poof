@@ -6,7 +6,7 @@ Publish takes a registered repo and turns it into a running service on AWS with 
 - CodeBuild computes a `cdk diff` of the project's own stack;
 - the owner approves it;
 - CodeBuild applies it and builds the image;
-- the projects host releases it to QA with a blue/green swap;
+- the app is released to QA: on AWS Lambda for apps with `runtime: lambda` (D42), or on the projects host with a blue/green swap for `ec2`;
 - the owner promotes it to prod.
 Merges to the default branch release automatically. Rollback re-releases an earlier image.
 
@@ -16,7 +16,7 @@ Merges to the default branch release automatically. Rollback re-releases an earl
 
 | | v1 (built) | Later |
 |---|---|---|
-| App shape | one public HTTP service in a container, optional Postgres | workers, cron, buckets, more services |
+| App shape | one public HTTP service: Node.js on Lambda (scales to zero), or a container on the projects host with optional Postgres | workers, cron, buckets, more services |
 | Environments | QA + prod per project, on one shared projects host | per-project hosts or Fargate |
 | Agent | proposal only (make the repo deployable) | read-only AWS MCP tools (docs, pricing, logs), failure diagnosis |
 | Owner gates | approve AWS changes, set secrets, promote, roll back | cost estimate on the approval screen |
@@ -64,6 +64,8 @@ All AWS calls from the API go through one interface, `ProjectsCloud` (`apps/api/
 | Per-project CDK stack | `infra/projects/lib/project-stack.ts` |
 | Platform (host, CodeBuild, roles) | `infra/aws/lib/projects-platform.ts` |
 | Host scripts (release, backup, heal) | `infra/projects-host/` |
+| Release to Lambda | `apps/api/src/publish/lambda-release.ts` |
+| Lambda packer and startup shim | `infra/lambda-runtime/` |
 | Publish page | `apps/shell/src/app/projects/[slug]/publish/` |
 
 ---
@@ -112,7 +114,7 @@ Hexagons are **gates**: the run waits there for the owner.
 | Apply | job | runs `cdk deploy` of the project stack in CodeBuild, then records URLs, spec and secret names | CodeBuild build id |
 | Build | job | zips the repo at the commit, builds the image in CodeBuild, pushes it to the project's ECR repository | CodeBuild build id |
 | Secrets | gate | waits until every secret the spec names has a value | none |
-| Release QA / prod | job | SSM runs `release.sh <project> <env> <tag>` on the projects host | SSM command id |
+| Release QA / prod | job | `ec2`: SSM runs `release.sh <project> <env> <tag>` on the projects host. `lambda`: a new revision, checked, then given the traffic (§10b) | SSM command id, or the Lambda revision id |
 | Test QA / Verify prod | check | the health path and `/` answer through the env's CloudFront address | none |
 | Promote | gate | the owner tries QA and promotes; declining ends the run | approval row |
 | Delete AWS stack | job | `cdk destroy` of the project stack in the apply job (unpublish) | CodeBuild build id |
@@ -206,18 +208,21 @@ The spec is written by an agent and turned into AWS resources, so it's **closed*
 
 ```yaml
 deploy:
+  runtime: lambda              # or ec2; a spec without it runs on ec2
   services:                    # exactly one in v1, must be public
     - name: web                # [a-z][a-z0-9-]{0,30}
       port: 3000               # inside the container
       health: /api/health      # path starting with /
       dockerfile: Dockerfile   # relative, inside the repo
       context: .
-      memory: 512              # MiB, 128–1024
+      memory: 512              # MiB, 128–1024; ec2 only
       env: { NODE_ENV: production }   # plain values, one line each
       secrets: [OPENAI_API_KEY]       # names only; values set on the Publish page
-      migrate: npx prisma migrate deploy
-  postgres: { version: 17 }    # 16 or 17; Poof sets DATABASE_URL
+      migrate: npx prisma migrate deploy   # ec2 only
+  postgres: { version: 17 }    # ec2 only; 16 or 17; Poof sets DATABASE_URL
 ```
+
+- **Runtime (D42).** The proposal agent writes `lambda` for new apps unless the app needs what only the host has: another language than Node.js, Postgres, a migrate command, files it must keep, or work outside a request. The schema rejects `postgres` and `migrate` on `lambda`.
 
 - **Reserved env** (`PORT`, `DATABASE_URL`, `POOF_ENV`, `POOF_PROJECT`, `POOF_RELEASE`) is set by Poof and can't be overridden. A name can't be both an env var and a secret.
 - **Paths** must be relative and can't contain `..`.
@@ -322,6 +327,47 @@ flowchart TB
 
 ---
 
+## 10b. Deep dive: apps on Lambda (D42)
+
+Apps with `runtime: lambda` run on AWS Lambda Web Functions: an ordinary Node.js HTTP server that starts on the first request and stops when nobody uses it. An idle app has no running cost; what remains is its stored package (cents) and its secrets, which cost the same on either runtime.
+
+```mermaid
+flowchart LR
+  u([User]) -->|HTTPS| cf[CloudFront<br/>same address as before]
+  cf -->|signed request| live[endpoint: live] --> cur[current revision]
+  api[Poof API] -->|signed health check| next[endpoint: next] --> new[new revision]
+  code[(Lambda code bucket<br/>project/tag.zip)] --> cur & new
+  cur -->|own role| sm[(this app's secrets)]
+```
+
+**Build.** The same Dockerfile and the same build job. Instead of pushing the image, `pack.mjs` takes the image's `WORKDIR` and its start command and makes a zip: `index.js` (Poof's startup shim), `app.json` and `app/`. The image must start with `node <file>` and unpack to at most 512 MB. System packages outside `WORKDIR` aren't carried over.
+
+**Start.** The shim reads the secrets from Secrets Manager, with the QA rule of §11, sets the same env as on the host, puts the visitor's address back in the `Host` header, and runs the app in the same process. Secrets are never in the function's settings, where they would be readable in plain text.
+
+**Release.** No CloudFormation, so it takes seconds:
+1. create a revision from the package;
+2. point the `next` endpoint at it and call the health path, up to 6 times;
+3. point `live` at it.
+Any failure before step 3 leaves the running version serving, and the stage shows the app's log. A revision whose app crashes still becomes active in Lambda, so only the health check tells. Rollback does the same with an earlier package.
+
+**The stack owns the functions, Poof owns what is live.** The project stack creates both endpoints on a placeholder that answers 503, and never touches them again. Changing any endpoint property in `project-stack.ts` would make CloudFormation send every app back to the placeholder, so a test pins them.
+
+**Moving an app between runtimes.** Change `runtime` in `poof.yaml` and merge. The addresses stay the same, so what browsers saved under them stays too. Apply adds the new resources and leaves both addresses alone. Each address moves when the app has been released on the new runtime in that environment: QA's at Release QA, prod's at Release prod, after you promote. Each move is one more `cdk deploy` of a few minutes. When the second has moved, the old runtime's resources in the stack are deleted. An app that leaves `ec2` keeps its containers and data on the projects host until it's unpublished, and rollback to a release built for the other runtime is refused.
+
+**Limits:**
+- a request can take at most 60 seconds, as through CloudFront today;
+- only `/tmp` is writable, and it's lost when the app stops;
+- no background work between requests;
+- at most 10 copies of an app run at once, which bounds the cost of a public address.
+
+**Logs** are in `/poof-projects/<stage>/lambda/<project>-<env>`, kept 30 days and deleted at unpublish. The Fixes page reads them like the host's. They aren't on the errors dashboard.
+
+**Access:**
+- only the app's own CloudFront address can call `live`, and only Poof's API can call `next`;
+- each environment has its own role, which reads that app's secrets and writes its logs; prod's can't read QA's. A permissions boundary caps every such role.
+
+---
+
 ## 11. Deep dive: secrets
 
 ```mermaid
@@ -378,11 +424,12 @@ sequenceDiagram
   - the final backup then captures the last writes;
   - the host data goes only after the backup succeeded.
 - **The backup refuses to skip a database.** If a database container exists but isn't running, the backup stage fails, and nothing on the host is removed.
+- **Apps on Lambda:** the functions and roles go with the stack, and the apply job then deletes the packages. The two host stages are skipped if the app never ran on the host.
 - **Safe to retry:** each stage can run again. `cdk destroy` of a deleted stack, the removal script and the record deletion all succeed when there's nothing left.
 - **The host command:** removal runs as `poof-projects release <project> --remove`, which hands off to `remove.sh`. The host's command list is fixed in its user data, which only runs at first boot, so a new command name would mean replacing the projects host.
 - **What remains afterwards:**
   - the final database dumps, kept 30 days by the backups bucket's lifecycle rule;
-  - the app's container logs in CloudWatch, until their retention expires;
+  - the app's container logs in CloudWatch, until their retention expires (the logs of an app on Lambda are deleted);
   - the runs and the release history in Poof.
 - **Secrets:** the Clean up stage checks every project secret with `DescribeSecret`. If one is only scheduled for deletion rather than gone, the stage says so, because a scheduled secret would block publishing the project again under the same name.
 - **Permissions:**
@@ -447,9 +494,10 @@ erDiagram
 |---|---|---|
 | Factory agent | edit the one repo through a 1-hour token, open a PR | touch AWS, see secrets, merge |
 | Owner | approve and reject, promote, set secrets, roll back | none (single-user Poof) |
-| Poof API (host role) | start the two CodeBuild projects, read and write the artifacts, send `release` to the projects host, write project secrets, read project parameters | create arbitrary AWS resources; it goes through the apply job |
-| CodeBuild apply | run Poof's CDK on project stacks, pass the CloudFormation execution role | manage other stacks; act on resources outside `poof-proj-*` |
-| CodeBuild build | push to project repositories | read secrets, call other AWS APIs |
+| Poof API (host role) | start the two CodeBuild projects, read and write the artifacts, send `release` to the projects host, add revisions to project functions with their own roles and move their traffic, write project secrets, read project parameters | create arbitrary AWS resources; it goes through the apply job |
+| CodeBuild apply | run Poof's CDK on project stacks, pass the CloudFormation execution role, which can create roles only for project functions and only with the permissions boundary | manage other stacks; act on resources outside `poof-proj-*` |
+| CodeBuild build | push to project repositories, add Lambda packages | read secrets, call other AWS APIs |
+| An app on Lambda | read its own environment's secrets, write its own logs | read another app's secrets, call other AWS APIs |
 | Projects host | pull project images, read project secrets and parameters, write backups | reach Poof's own database or secrets |
 | Internet | reach CloudFront | reach the projects host directly (prefix list + origin header) |
 

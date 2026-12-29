@@ -88,9 +88,10 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
     const live = await this.prisma.release.findMany({
       where: { env: 'prod', status: 'live' },
       orderBy: { createdAt: 'asc' },
-      select: { projectId: true, sha: true, project: { select: { slug: true } } },
+      select: { projectId: true, sha: true, runtime: true, project: { select: { slug: true } } },
     });
-    const { events, truncated } = live.length ? await this.logs.read(from, to) : { events: [], truncated: false };
+    const onLambda = live.filter((r) => r.runtime === 'lambda').map((r) => r.project.slug);
+    const { events, truncated } = live.length ? await this.logs.read(from, to, onLambda) : { events: [], truncated: false };
     if (truncated) this.log.warn({ message: 'too many project log lines in one read; some were skipped' });
 
     for (const { projectId, sha, project } of new Map(live.map((r) => [r.projectId, r])).values()) {

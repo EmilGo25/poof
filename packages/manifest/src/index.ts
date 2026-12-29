@@ -1,6 +1,6 @@
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
-import { deploySchema, type DeploySpec } from './deploy.js';
+import { deployRuntimeSchema, deploySchema, type DeploySpec } from './deploy.js';
 
 export * from './deploy.js';
 
@@ -81,6 +81,11 @@ export const manifestSchema = z
       })
       .optional(),
     deploy: deploySchema.optional(),
+    /**
+     * Written by Poof into the copy the apply job reads, ignored in a repo's file: which runtime
+     * each environment's address points at while an app moves from one to the other (D42).
+     */
+    serving: z.object({ qa: deployRuntimeSchema, prod: deployRuntimeSchema }).optional(),
   })
   .refine((m) => !m.envs || m.envs.prod.port !== m.envs.qa.port, {
     message: 'prod and qa ports must differ',

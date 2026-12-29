@@ -122,6 +122,8 @@ export interface Release {
   imageTag: string;
   sha: string;
   runId: string | null;
+  /** What it was built for: AWS Lambda, or the projects host (ec2). */
+  runtime: "lambda" | "ec2";
   status: "live" | "superseded" | "failed";
   createdAt: string;
 }

@@ -58,6 +58,7 @@ Poof is a **personal gateway and software factory for private AI projects**.
 | D39 | **Publish checks that an app logs its critical and high failures** (§4.6): the proposal agent reviews the server code, adds missing logging in the proposal PR and reports each failure point as logged, added or missing. The Log check stage reads the report and shows it on Approval; gaps are a warning, not a block | Poof can only collect what an app prints (D38), so an error that is caught and dropped is invisible in production. Owner's choice: warn, because the report is an agent's judgement and a false alarm shouldn't stop a release. First publish only; later merges run no agent. |
 | D40 | **Self-healing for published projects, with one review at the end** (§4.7, first part built: detection, the Fixes page and "Fix this"): an `incidents` module in Poof's API, not a separate service, groups production errors into incidents and starts a fix run for each. The fix is proven by a test, released to QA from its PR branch, and waits for one owner approval that merges it and promotes the same image. A Fixes page shows every incident and attempt | For incident runs only, one approval replaces the code gate (D27) and the prod gate (D12); prod still always needs the owner. Starting fixes without a click waits for restricted worker egress (closes part of D33) and separate QA secrets (changes D20). Poof itself is out of scope: D36 covers it. |
 | D41 | **Optional QA-only secret values for published projects** (extends D20): every secret name has a second Secrets Manager secret for QA; until the owner sets it, QA uses the shared value | Self-healing (D40) will run fixes on QA before the review, and unreviewed code must not hold prod keys. A fix may skip the pre-QA review only when all of the app's QA values are set. |
+| D42 | **Published apps run on AWS Lambda by default, and on the projects host when they need it** (§4.6, extends D37): `runtime: lambda \| ec2` in the `deploy:` spec. Lambda Web Functions run the app's ordinary Node.js server and scale to zero. The same Dockerfile and build job make the package. Each environment has its own function and its own role within a permissions boundary. Specs without `runtime` stay on `ec2`, and an app moves one address at a time | The owner doesn't use every app every day, and some days uses none, but the host costs the same either way. Web Functions rather than ordinary Lambda functions: no rewrite, many requests per copy, and no payload limit on form-filler's PDF uploads that API Gateway or a function URL would add. They are Node.js only, so apps in other languages, with Postgres or with files to keep stay on the host. The host's cost ends only when the last app leaves it |
 | D22 | **AWS region `eu-north-1`**, profile `poof` (new AWS experience project, FREE plan, $100 credits; Bedrock, AgentCore, ECR, S3, CodeBuild, CloudFormation, Secrets Manager, KMS and CloudWatch are all on the free-plan list) | All AWS resources go there. Other regions are blocked by an organization policy. Bedrock Claude via `eu.*` inference profiles. |
 
 ## 2. Prior art: what we borrow
@@ -282,6 +283,7 @@ Publish (§4.6) uses a separate proposal run for the Dockerfile, health endpoint
 
 ```yaml
 deploy:
+  runtime: lambda                   # or ec2 (D42); without it, ec2
   services:
     - name: web
       dockerfile: Dockerfile        # built for linux/arm64
@@ -305,6 +307,7 @@ deploy:
 | Block | v1 | Implementation |
 |---|---|---|
 | `services[]` (one public web service) | yes | One container per environment on the projects host behind Caddy, one CloudFront distribution per environment, Docker health check, heal timer (as in D36) |
+| `runtime: lambda` (D42) | yes | The service as an AWS Lambda Web Function per environment behind the same kind of CloudFront address. Node.js only; no Postgres, migrations or kept files. Details in `docs/PUBLISH.md` §10b |
 | `postgres` | yes | One Postgres container per environment on the projects host, each with its own host volume. Daily `pg_dump` of prod to the projects backup bucket |
 | `secrets` | yes | One Secrets Manager secret per project and name, values set by the owner in Poof, rendered into the container's env file at release |
 | Worker / cron services | v2 | Non-public containers; cron through a systemd timer |

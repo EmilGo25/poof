@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { deploySchema, parseManifest, secretNames } from './index.js';
+import { deploySchema, parseManifest, runtimeOf, secretNames } from './index.js';
 
 const formFiller = `
 name: form-filler
@@ -73,5 +73,19 @@ describe('deploy spec', () => {
   it('requires a health path that starts with /', () => {
     expect(errorsOf({ services: [{ ...web, health: 'health' }] })).not.toEqual([]);
     expect(errorsOf({ services: [{ ...web, health: '/a b' }] })).not.toEqual([]);
+  });
+
+  it('keeps specs without a runtime on ec2, and unchanged (D42)', () => {
+    const old = deploySchema.parse({ services: [web] });
+    expect(old).not.toHaveProperty('runtime'); // or every published app would need a new approval
+    expect(runtimeOf(old)).toBe('ec2');
+    expect(runtimeOf(deploySchema.parse({ runtime: 'lambda', services: [web] }))).toBe('lambda');
+    expect(errorsOf({ runtime: 'fargate', services: [web] })).not.toEqual([]);
+  });
+
+  it('refuses on lambda what only the host has', () => {
+    expect(errorsOf({ runtime: 'lambda', services: [web], postgres: {} }).join()).toMatch(/Postgres needs runtime: ec2/);
+    expect(errorsOf({ runtime: 'lambda', services: [{ ...web, migrate: 'x' }] }).join()).toMatch(/migrate command needs runtime: ec2/);
+    expect(errorsOf({ services: [{ ...web, secrets: ['AWS_LAMBDA_X'] }] }).join()).toMatch(/reserved by Lambda/);
   });
 });

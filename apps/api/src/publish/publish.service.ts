@@ -11,7 +11,9 @@ import {
 import { createSseParser, type WorkerInvocation } from '@poof/events';
 import {
   parseDeploySection,
+  runtimeOf,
   secretNames,
+  type DeployRuntime,
   type DeploySpec,
   type PoofManifest,
 } from '@poof/manifest';
@@ -36,6 +38,7 @@ import {
 } from './graph.js';
 import { deployedSpec } from './deployed.js';
 import { describeLogCheck, parseLogCheck, type LogCheck } from './log-check.js';
+import { lambdaRelease, type LambdaReleaseState } from './lambda-release.js';
 import { PROPOSAL_PROMPT } from './proposal.js';
 
 type Json = Record<string, unknown>;
@@ -64,6 +67,11 @@ interface StageExt {
   prNumber?: number;
   summary?: string;
   attempts?: number;
+  /** Release of an app on Lambda (D42). */
+  lambda?: LambdaReleaseState;
+  /** The release itself is done; the address is moving to its runtime. */
+  released?: boolean;
+  switchBuildId?: string;
 }
 
 interface RunData {
@@ -74,6 +82,8 @@ interface RunData {
   tag?: string;
   mergedSha?: string;
   logCheck?: LogCheck;
+  /** Rollback: the runtime the release was built for. Other runs use the spec's. */
+  runtime?: DeployRuntime;
 }
 
 const PUBLISHABLE = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -252,11 +262,17 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     });
     if (!target || target.status === 'failed')
       throw new NotFoundException('No such successful release');
+    // An image can't run on Lambda, nor a Lambda package on the host (D42).
+    const live = await this.liveRuntime(project.id, env);
+    if (live && live !== target.runtime)
+      throw new ConflictException(
+        `${env} runs on ${live} now and that release was built for ${target.runtime}; change runtime in poof.yaml and release again`,
+      );
     const run = await this.createRun(
       project.id,
       'rollback',
       `Roll back ${env} to ${target.imageTag}`,
-      { tag: target.imageTag, sha: target.sha },
+      { tag: target.imageTag, sha: target.sha, runtime: target.runtime as DeployRuntime },
       env,
     );
     void this.advance(run.id);
@@ -799,7 +815,11 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         if ('error' in r) return { status: 'failed', detail: r.error };
         spec = r.deploy;
       }
-      const specKey = await this.uploadSpec(run, spec);
+      const specKey = await this.uploadSpec(
+        run,
+        spec,
+        await this.serving(run.projectId, spec),
+      );
       const buildId = await this.cloud.startApply(
         'diff',
         specKey,
@@ -817,9 +837,14 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     const log = await this.cloud.jobLog(ext.buildId!);
     if (status === 'failed')
       return { status: 'failed', detail: 'cdk diff failed', output: tail(log) };
+    const to = runtimeOf(data.spec!);
+    const serving = await this.serving(run.projectId, data.spec!);
+    const moves = serving.qa !== to || serving.prod !== to;
     return {
       status: 'passed',
-      detail: 'cdk diff ready',
+      detail: moves
+        ? `cdk diff ready; the app moves to ${to}: each address switches when you release there, prod when you promote`
+        : 'cdk diff ready',
       output: extractDiff(log),
     };
   }
@@ -957,6 +982,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         dockerfile: svc.dockerfile,
         context: svc.context,
         sourceKey,
+        runtime: runtimeOf(spec),
       });
       return {
         status: 'running',
@@ -971,12 +997,12 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     if (status === 'failed')
       return {
         status: 'failed',
-        detail: 'image build failed',
+        detail: 'build failed',
         output: tail(log),
       };
     return {
       status: 'passed',
-      detail: `image ${data.tag}`,
+      detail: runtimeOf(spec) === 'lambda' ? `Lambda package ${data.tag}` : `image ${data.tag}`,
       output: tail(log, 4000),
     };
   }
@@ -1002,10 +1028,8 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     return { status: 'passed', detail: `${names.length} set` };
   }
 
-  private async release(
-    { run, data, ext }: Ctx,
-    env: 'qa' | 'prod',
-  ): Promise<StepResult> {
+  private async release(ctx: Ctx, env: 'qa' | 'prod'): Promise<StepResult> {
+    const { run, data, ext } = ctx;
     if (
       !PUBLISHABLE.test(run.project.slug) ||
       !data.tag ||
@@ -1013,37 +1037,58 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     ) {
       return { status: 'failed', detail: 'invalid project name or image tag' };
     }
-    if (!ext.commandId) {
-      const commandId = await this.cloud.release(
-        run.project.slug,
-        env,
-        data.tag,
-      );
-      return {
-        status: 'running',
-        detail: `releasing ${data.tag} to ${env}`,
-        external: { commandId },
-      };
+    const spec =
+      data.spec ?? (run.project.deploySpec as unknown as DeploySpec | null);
+    if (!spec) return { status: 'failed', detail: 'no deploy spec' };
+    const runtime = data.runtime ?? runtimeOf(spec);
+    let output: string | undefined;
+    if (!ext.released) {
+      const r =
+        runtime === 'lambda'
+          ? await this.releaseToLambda(ctx, env, spec)
+          : await this.releaseToHost(ctx, env);
+      if (r.status === 'failed') {
+        await this.prisma.release.create({
+          data: {
+            projectId: run.projectId,
+            env,
+            imageTag: data.tag,
+            sha: data.sha ?? '',
+            runId: run.id,
+            runtime,
+            status: 'failed',
+          },
+        });
+      }
+      if (r.status !== 'passed') return r;
+      output = r.output;
     }
-    const r = await this.cloud.command(ext.commandId!);
-    if (r.status === 'running') return { status: 'running' };
-    const output = tail(`${r.stdout}\n${r.stderr}`.trim(), 8000);
-    if (r.status === 'failed') {
-      await this.prisma.release.create({
-        data: {
-          projectId: run.projectId,
-          env,
-          imageTag: data.tag,
-          sha: data.sha ?? '',
-          runId: run.id,
+    // Moving to another runtime: the address follows only now that the app runs there (D42).
+    const from = await this.liveRuntime(run.projectId, env);
+    if (from && from !== runtime) {
+      if (!ext.switchBuildId) {
+        const serving = { ...(await this.serving(run.projectId, spec)), [env]: runtime };
+        const buildId = await this.cloud.startApply(
+          'deploy',
+          await this.uploadSpec(run, spec, serving, `-${env}`),
+          this.poofCommit(),
+        );
+        return {
+          status: 'running',
+          detail: `released; moving the ${env} address from ${from} to ${runtime} (CloudFront takes a few minutes)`,
+          external: { released: true, switchBuildId: buildId },
+        };
+      }
+      const status = await this.cloud.job(ext.switchBuildId);
+      if (status === 'running') return { status: 'running' };
+      const log = tail(await this.cloud.jobLog(ext.switchBuildId), 8000);
+      if (status === 'failed')
+        return {
           status: 'failed',
-        },
-      });
-      return {
-        status: 'failed',
-        detail: lastLine(r.stderr) || lastLine(r.stdout) || 'release failed',
-        output,
-      };
+          detail: `released on ${runtime}, but the ${env} address didn't move; it still serves the old version on ${from}`,
+          output: log,
+        };
+      output = log;
     }
     await this.cloud.recordRelease(run.project.slug, env, data.tag);
     await this.prisma.release.updateMany({
@@ -1057,6 +1102,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         imageTag: data.tag,
         sha: data.sha ?? '',
         runId: run.id,
+        runtime,
         status: 'live',
       },
     });
@@ -1069,6 +1115,75 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     return { status: 'passed', detail: `${data.tag} live on ${env}`, output };
   }
 
+  /** release.sh on the projects host. */
+  private async releaseToHost(
+    { run, data, ext }: Ctx,
+    env: 'qa' | 'prod',
+  ): Promise<ReleaseResult> {
+    if (!ext.commandId) {
+      const commandId = await this.cloud.release(
+        run.project.slug,
+        env,
+        data.tag!,
+      );
+      return {
+        status: 'running',
+        detail: `releasing ${data.tag} to ${env}`,
+        external: { commandId },
+      };
+    }
+    const r = await this.cloud.command(ext.commandId);
+    if (r.status === 'running') return { status: 'running' };
+    const output = tail(`${r.stdout}\n${r.stderr}`.trim(), 8000);
+    if (r.status === 'failed')
+      return {
+        status: 'failed',
+        detail: lastLine(r.stderr) || lastLine(r.stdout) || 'release failed',
+        output,
+      };
+    return { status: 'passed', output };
+  }
+
+  private async releaseToLambda(
+    { run, stage, data, ext }: Ctx,
+    env: 'qa' | 'prod',
+    spec: DeploySpec,
+  ): Promise<ReleaseResult> {
+    const project = run.project.slug;
+    const r = await lambdaRelease(
+      this.cloud,
+      { project, env, tag: data.tag!, spec },
+      ext.lambda ?? {},
+    );
+    if (r.status === 'running')
+      return { status: 'running', detail: r.detail, external: { lambda: r.state } };
+    if (r.status === 'succeeded') return { status: 'passed' };
+    const log = await this.cloud
+      .lambdaLog(project, env, stage.startedAt ?? new Date(Date.now() - 600_000))
+      .catch((e) => `couldn't read the app's log: ${(e as Error).message}`);
+    return { status: 'failed', detail: r.detail, output: tail(log, 8000) };
+  }
+
+  /** The runtime of what an environment serves now, or null before its first release. */
+  private async liveRuntime(
+    projectId: string,
+    env: 'qa' | 'prod',
+  ): Promise<DeployRuntime | null> {
+    const live = await this.prisma.release.findFirst({
+      where: { projectId, env, status: 'live' },
+    });
+    return (live?.runtime as DeployRuntime | undefined) ?? null;
+  }
+
+  /** Where each address must point: at what is live there, or the spec's runtime before that. */
+  private async serving(projectId: string, spec: DeploySpec) {
+    const [qa, prod] = await Promise.all([
+      this.liveRuntime(projectId, 'qa'),
+      this.liveRuntime(projectId, 'prod'),
+    ]);
+    return { qa: qa ?? runtimeOf(spec), prod: prod ?? runtimeOf(spec) };
+  }
+
   // ---------- unpublish ----------
 
   /** cdk destroy of the project stack, through the apply job (same pinned code, same CFN role). */
@@ -1076,7 +1191,11 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     if (!ext.buildId) {
       if (!data.spec)
         return { status: 'failed', detail: 'no deploy spec recorded for this project' };
-      const specKey = await this.uploadSpec(run, data.spec);
+      const specKey = await this.uploadSpec(
+        run,
+        data.spec,
+        await this.serving(run.projectId, data.spec),
+      );
       const buildId = await this.cloud.startApply(
         'destroy',
         specKey,
@@ -1101,19 +1220,28 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     });
     return {
       status: 'passed',
-      detail: 'project stack deleted: CloudFront, image repository, secrets, parameters',
+      detail: 'project stack deleted: CloudFront, images or Lambda functions, secrets, parameters',
       output: tail(log, 4000),
     };
   }
 
   /** A command on the projects host: the final database backup, or removing the project. */
   private async hostStep(
-    { run, ext }: Ctx,
+    { run, data, ext }: Ctx,
     what: 'backup' | 'remove',
   ): Promise<StepResult> {
     const slug = run.project.slug;
     if (!PUBLISHABLE.test(slug))
       return { status: 'failed', detail: 'invalid project name' };
+    // An app that only ever ran on Lambda has nothing on the host (D42).
+    if (
+      data.spec &&
+      runtimeOf(data.spec) === 'lambda' &&
+      !(await this.prisma.release.count({
+        where: { projectId: run.projectId, runtime: 'ec2' },
+      }))
+    )
+      return { status: 'passed', detail: 'nothing on the projects host: the app ran on Lambda' };
     if (!ext.commandId) {
       const commandId =
         what === 'backup'
@@ -1294,11 +1422,13 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
   private async uploadSpec(
     run: RunWithStages,
     spec: DeploySpec,
+    serving: Record<'qa' | 'prod', DeployRuntime>,
+    suffix = '',
   ): Promise<string> {
-    const key = `specs/${run.project.slug}/${run.id}.yaml`;
+    const key = `specs/${run.project.slug}/${run.id}${suffix}.yaml`;
     await this.cloud.putObject(
       key,
-      JSON.stringify({ name: run.project.slug, deploy: spec }),
+      JSON.stringify({ name: run.project.slug, deploy: spec, serving }),
     );
     return key;
   }
@@ -1357,6 +1487,10 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     });
   }
 }
+
+type ReleaseResult =
+  | { status: 'passed'; output?: string }
+  | Extract<StepResult, { status: 'running' | 'waiting' | 'failed' }>;
 
 type RunWithStages = Prisma.RunGetPayload<{
   include: { project: true; stages: true };

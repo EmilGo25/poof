@@ -15,7 +15,10 @@ const ENV_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 /** Set by Poof on every container; a spec can't override them. */
 export const RESERVED_ENV = ['PORT', 'DATABASE_URL', 'POOF_ENV', 'POOF_PROJECT', 'POOF_RELEASE'] as const;
 
-const envName = z.string().regex(ENV_NAME, 'UPPER_SNAKE_CASE, at most 64 characters');
+const envName = z
+  .string()
+  .regex(ENV_NAME, 'UPPER_SNAKE_CASE, at most 64 characters')
+  .refine((n) => !n.startsWith('AWS_LAMBDA_'), 'AWS_LAMBDA_ names are reserved by Lambda');
 
 const repoPath = z
   .string()
@@ -37,7 +40,7 @@ const service = z.strictObject({
     .regex(/^\/\S*$/, 'a path starting with /')
     .default('/'),
   public: z.boolean().default(true),
-  /** Container memory limit in MiB on the shared projects host. */
+  /** Container memory limit in MiB on the shared projects host. Lambda sizes itself and ignores it. */
   memory: z.number().int().min(128).max(1024).default(512),
   env: z.record(envName, z.string().max(1000).regex(/^[^\r\n]*$/, 'one line')).default({}),
   /** Names only. The owner sets the values in Poof; they never live in the repo. */
@@ -46,8 +49,18 @@ const service = z.strictObject({
   migrate: z.string().min(1).max(500).optional(),
 });
 
+/**
+ * Where a published app runs (D42). `lambda`: AWS Lambda Web Functions, Node.js only; scales to
+ * zero, so an unused app costs nothing. `ec2`: a container on the always-on projects host.
+ */
+export const RUNTIMES = ['lambda', 'ec2'] as const;
+export const deployRuntimeSchema = z.enum(RUNTIMES);
+export type DeployRuntime = z.infer<typeof deployRuntimeSchema>;
+
 export const deploySchema = z
   .strictObject({
+    /** No default here on purpose: specs from before D42 don't have it, and they run on ec2 (runtimeOf). */
+    runtime: deployRuntimeSchema.optional(),
     services: z
       .array(service)
       .length(1, 'v1 supports exactly one service')
@@ -57,6 +70,12 @@ export const deploySchema = z
       .optional(),
   })
   .superRefine((spec, ctx) => {
+    if (spec.runtime === 'lambda') {
+      const needsHost = (path: (string | number)[], what: string) =>
+        ctx.addIssue({ code: 'custom', path, message: `${what} needs runtime: ec2` });
+      if (spec.postgres) needsHost(['postgres'], 'Postgres');
+      spec.services.forEach((svc, i) => svc.migrate && needsHost(['services', i, 'migrate'], 'a migrate command'));
+    }
     spec.services.forEach((svc, i) => {
       const at = (key: string) => ['services', i, key];
       for (const name of Object.keys(svc.env)) {
@@ -80,6 +99,9 @@ export const deploySchema = z
 
 export type DeploySpec = z.infer<typeof deploySchema>;
 export type DeployService = DeploySpec['services'][number];
+
+/** The spec's runtime. Specs from before D42 name none and keep running on the projects host. */
+export const runtimeOf = (spec: Pick<DeploySpec, 'runtime'>): DeployRuntime => spec.runtime ?? 'ec2';
 
 /** The two environments every published project gets (D37). */
 export const DEPLOY_ENVS = ['qa', 'prod'] as const;
