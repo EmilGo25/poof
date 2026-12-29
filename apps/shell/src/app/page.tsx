@@ -16,11 +16,12 @@ function ProjectGrid() {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const load = () =>
+    api<Project[]>("/projects")
+      .then(setProjects)
+      .catch((e: Error) => setError(e.message));
+
   useEffect(() => {
-    const load = () =>
-      api<Project[]>("/projects")
-        .then(setProjects)
-        .catch((e: Error) => setError(e.message));
     load();
     const t = setInterval(load, 10_000); // refresh up/down status
     return () => clearInterval(t);
@@ -61,7 +62,7 @@ function ProjectGrid() {
       {projects && projects.length > 0 && (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {projects.map((p) => (
-            <ProjectCard key={p.id} project={p} />
+            <ProjectCard key={p.id} project={p} onRemoved={() => void load()} />
           ))}
         </div>
       )}

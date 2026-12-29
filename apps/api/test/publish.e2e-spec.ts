@@ -396,6 +396,9 @@ describe('Publish (e2e)', () => {
       { name: 'prod', port: 3970, url: siteUrl, up: true, hosted: true },
       { name: 'qa', port: 3971, url: siteUrl, up: true, hosted: true },
     ]);
+    // A deployed app can't be removed from Poof: unpublish it first.
+    expect(listed.removable).toMatchObject({ deployed: true, possible: false });
+    await http().delete(`/projects/${listed.id}`).set('Cookie', cookie).expect(409);
     // The secret value is never stored by Poof.
     const dump =
       JSON.stringify(
@@ -601,6 +604,12 @@ describe('Publish (e2e)', () => {
     expect(cancelled.stages.find((x: { key: string }) => x.key === 'secrets').detail).toMatch(/cancelled/);
     await http().post(`/publish-runs/${waiting.id}/retry`).set('Cookie', cookie).expect(409);
     expect(done.project.publishState).toBe('unpublished');
+
+    // Once unpublished, it can be removed from Poof (with its runs and history).
+    const card = (await http().get('/projects').set('Cookie', cookie).expect(200)).body.find((p: { slug: string }) => p.slug === 'arena');
+    expect(card.removable).toEqual({ deployed: false, possible: true, reason: null });
+    await http().delete(`/projects/${project.id}`).set('Cookie', cookie).expect(204);
+    expect(await prisma.run.count({ where: { projectId: project.id } })).toBe(0);
   });
 
   it('refuses to unpublish an app with nothing in AWS', async () => {
@@ -608,5 +617,17 @@ describe('Publish (e2e)', () => {
     const o = (await http().get('/projects/fresh/publish').set('Cookie', cookie).expect(200)).body;
     expect(o.unpublish).toMatchObject({ deployed: false, possible: false });
     await http().post('/projects/fresh/unpublish').set('Cookie', cookie).send({ confirm: 'fresh' }).expect(409);
+
+    // Never published: removable, unless a run is in progress or waiting (here a factory PR).
+    const fresh = await prisma.project.findUniqueOrThrow({ where: { slug: 'fresh' } });
+    const factory = await prisma.run.create({
+      data: { projectId: fresh.id, prompt: 'x', branch: 'poof/x', state: 'awaiting_code_approval' },
+    });
+    const card = async () =>
+      (await http().get('/projects').set('Cookie', cookie).expect(200)).body.find((p: { slug: string }) => p.slug === 'fresh');
+    expect((await card()).removable).toMatchObject({ deployed: false, possible: false, reason: expect.stringMatching(/factory run/) });
+    await http().delete(`/projects/${fresh.id}`).set('Cookie', cookie).expect(409);
+    await prisma.run.update({ where: { id: factory.id }, data: { state: 'rejected' } });
+    await http().delete(`/projects/${fresh.id}`).set('Cookie', cookie).expect(204);
   });
 });
