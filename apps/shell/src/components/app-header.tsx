@@ -1,10 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { LogOut, Settings } from "lucide-react";
+import { Bandage, LogOut, Settings } from "lucide-react";
 import { api, type Me } from "@/lib/api";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 
 export function PoofMark() {
   return (
@@ -28,6 +28,9 @@ export function AppHeader({ me }: { me?: Me }) {
         <PoofMark />
         {me && (
           <div className="flex items-center gap-2">
+            <Link href="/fixes" className={buttonVariants({ variant: "ghost", size: "sm" })}>
+              <Bandage /> Fixes
+            </Link>
             <Avatar className="size-7">
               <AvatarImage src={me.avatarUrl} alt={me.login} />
               <AvatarFallback>{me.login.slice(0, 2).toUpperCase()}</AvatarFallback>

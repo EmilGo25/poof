@@ -34,6 +34,18 @@ logs_to() { # <stream> → sets log_opts
 }
 die() { echo "✗ $*" >&2; exit 1; }
 
+# health_event <project> <env> <type> <message>: an error line in the <project>/<env>/health log
+# stream, which Poof turns into an incident (D40). Best effort: healing matters more than telling.
+health_event() {
+  local line; line="$(jq -cn --arg t "$3" --arg m "$4" '{level: "error", errorType: $t, message: $m}')"
+  if [ -n "$POOF_LOCAL" ]; then echo "$line" >> "$POOF_LOCAL/health-events"; return 0; fi
+  local group="/poof-projects/$STAGE/apps" stream="$1/$2/health"
+  aws logs create-log-stream --log-group-name "$group" --log-stream-name "$stream" 2>/dev/null || true
+  aws logs put-log-events --log-group-name "$group" --log-stream-name "$stream" \
+    --log-events "$(jq -cn --arg m "$line" --argjson ts "$(date +%s)000" '[{timestamp: $ts, message: $m}]')" >/dev/null \
+    || log "couldn't report a health event for $1 $2"
+}
+
 # param <name under /poof-projects/<stage>/>
 param() {
   if [ -n "$POOF_LOCAL" ]; then cat "$POOF_LOCAL/params/$1"

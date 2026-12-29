@@ -403,3 +403,13 @@ Implementation decisions made while building phase 0:
 - Clean up deletes the per-environment release records, which live outside the stack. That's the only new permission for Poof's API: `ssm:DeleteParameter(s)` on `*/{qa,prod}/release`.
 - The docs don't say whether a CloudFormation stack deletion removes a Secrets Manager secret at once or schedules it. Clean up checks each secret and reports any still present, because a scheduled secret would block republishing under the same name. To verify on the first real unpublish.
 - The Publish page shows an Unpublish card (type the project name to confirm) when the project has a stack and no run is active. A finished unpublish shows as "Removed".
+
+### Self-healing, part 1: detection and the Fixes page (D40) (2026-12-29)
+- Built: the API reads the published projects' prod logs every minute, groups errors into incidents, and shows them on `/fixes`. "Fix this" starts a factory run with the error as context; every attempt stays in the incident's history.
+- The status shown is derived from the runs and releases, not stored, so it can't disagree with them. An error seen again after its fix reached prod shows as "Came back".
+- Log text goes in the run's context, never its prompt, because the prompt is copied into the PR. Known credential formats and emails are removed first.
+- Prod only: errors on QA belong to the release being tested.
+- The projects host now reports exited apps and failed health checks as log lines, so a crash without a stack trace also opens an incident.
+- Poof's API gained one permission: reading the projects' log group.
+- Found: prod apps released before D38 don't ship logs to CloudWatch yet. Each one starts at its next prod release.
+- Not yet: notifications for new incidents, proof that the test fails without the fix, QA before the merge, automatic rollback, and automatic starts.

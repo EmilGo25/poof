@@ -182,6 +182,7 @@ export interface Run {
   prUrl: string | null;
   commitSha: string | null;
   mergedSha: string | null;
+  incidentId?: string | null;
   checksState: "none" | "pending" | "success" | "failure";
   summary: string | null;
   error: string | null;
@@ -212,6 +213,56 @@ export type RunEvent =
     }
   | { ts: string; type: "auth"; agent: string; subscription: boolean; plan?: string; detail: string }
   | { ts: string; type: "error"; message: string };
+
+// ---- Self-healing (D40) ----
+
+export type IncidentPhase =
+  | "review"
+  | "promote"
+  | "new"
+  | "returned"
+  | "fix_failed"
+  | "release_failed"
+  | "fixing"
+  | "releasing"
+  | "shipped"
+  | "resolved"
+  | "ignored";
+
+export interface Incident {
+  id: string;
+  project: { id: string; slug: string; name: string; icon: string | null; repoPath: string };
+  env: "prod" | "qa";
+  source: "log" | "health";
+  errorType: string;
+  message: string;
+  count: number;
+  firstSeen: string;
+  lastSeen: string;
+  liveSha: string | null;
+  resolvedAt: string | null;
+  phase: IncidentPhase;
+  attemptCount: number;
+  costUsd: number;
+}
+
+export interface FixAttempt
+  extends Pick<Run, "id" | "state" | "prNumber" | "prUrl" | "checksState" | "summary" | "error" | "costUsd" | "createdAt"> {
+  mergedAt: string | null;
+  release: { runId: string; state: PublishRunState; shippedAt: string | null } | null;
+}
+
+export interface IncidentDetail extends Incident {
+  excerpt: string;
+  attempts: FixAttempt[];
+}
+
+export interface IncidentsOverview {
+  enabled: boolean;
+  readTo: string | null;
+  error: string | null;
+  incidents: Incident[];
+}
 
 export interface AgentKind {
   kind: string;

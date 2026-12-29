@@ -50,6 +50,7 @@ model Project {
   releasedSha    String?
   releases       Release[]
   secrets        ProjectSecret[]
+  incidents      Incident[]
 
   // Agent policy (per project). Lives in Poof's DB, not poof.yaml, so the agent can't raise its own limits.
   /// null = use the default connection
@@ -87,7 +88,7 @@ model Run {
   project     Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
   /// change (factory run) | publish | release | rollback (D37: their steps are RunStage rows)
   kind        String     @default("change")
-  /// shell | chat | widget
+  /// shell | chat | widget | publish | incident
   origin      String     @default("shell")
   prompt      String
   context     Json?
@@ -97,6 +98,7 @@ model Run {
   prUrl       String?
   commitSha   String?
   mergedSha   String?
+  mergedAt    DateTime?
   /// none | pending | success | failure (GitHub checks on the PR head)
   checksState String     @default("none")
   summary     String?
@@ -111,11 +113,15 @@ model Run {
   events      RunEvent[]
   approvals   Approval[]
   stages      RunStage[]
+  /// The production error this run tries to fix (D40): one run per attempt.
+  incidentId  String?
+  incident    Incident?  @relation(fields: [incidentId], references: [id], onDelete: SetNull)
   /// Values passed between publish stages (commit, image tag, spec, …). Never secrets.
   data        Json?
 
   @@index([projectId, createdAt])
   @@index([state])
+  @@index([incidentId])
   @@map("runs")
 }
 
@@ -226,4 +232,43 @@ model ProjectSecret {
 
   @@id([projectId, name])
   @@map("project_secrets")
+}
+
+/// A production error of a published project (D40 §4.7). Repeats of one error share a row.
+/// What the owner sees (fixing, in review, shipped …) is derived from its runs: src/incidents/phase.ts.
+model Incident {
+  id          String    @id @default(uuid())
+  projectId   String
+  project     Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// prod (qa later)
+  env         String
+  /// log | health
+  source      String
+  errorType   String
+  fingerprint String
+  message     String
+  /// The latest occurrence's log lines, redacted. Kept here because CloudWatch drops logs after 30 days.
+  excerpt     String
+  /// open | resolved | ignored: the owner's decision. A resolved error that returns is opened again.
+  status      String    @default("open")
+  count       Int       @default(0)
+  firstSeen   DateTime
+  lastSeen    DateTime
+  /// Commit live when it was last seen
+  liveSha     String?
+  resolvedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  runs        Run[]
+
+  @@unique([projectId, env, errorType, fingerprint])
+  @@index([lastSeen])
+  @@map("incidents")
+}
+
+/// How far a log group has been read, so a restart neither skips nor counts lines twice.
+model LogCursor {
+  name   String   @id
+  readTo DateTime
+
+  @@map("log_cursors")
 }

@@ -106,7 +106,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
 
   // ---------- commands ----------
 
-  async create(input: { projectSlug: string; prompt: string; origin?: string; context?: Record<string, unknown> }) {
+  async create(input: { projectSlug: string; prompt: string; origin?: string; context?: Record<string, unknown>; incidentId?: string }) {
     const project = await this.prisma.project.findUnique({ where: { slug: input.projectSlug } });
     if (!project) throw new NotFoundException(`No project "${input.projectSlug}"`);
     const { connectionId } = await this.connections.resolveForProject(project.id);
@@ -118,6 +118,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
         prompt: input.prompt,
         context: input.context as Prisma.InputJsonValue | undefined,
         branch: 'pending',
+        incidentId: input.incidentId,
       },
     });
     const branch = `poof/${run.id.slice(0, 8)}`;
@@ -138,7 +139,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
       const firstLine = (run.summary ?? run.prompt).split('\n').map((l) => l.replace(/^#+\s*/, '').trim()).find(Boolean) ?? 'Poof change';
       const sha = await this.github.mergePull(run.project.repoPath, run.prNumber, firstLine.slice(0, 72));
       await this.github.deleteBranch(run.project.repoPath, run.branch).catch(() => undefined);
-      await this.prisma.run.update({ where: { id }, data: { state: 'merged', mergedSha: sha } });
+      await this.prisma.run.update({ where: { id }, data: { state: 'merged', mergedSha: sha, mergedAt: new Date() } });
       await this.emit(id, { type: 'status', step: 'merged', detail: sha });
     } catch (e) {
       // Merge failed (conflict, branch protection …): back to the gate so the owner can act.
@@ -251,7 +252,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
         const pr = await this.github.getPull(run.project.repoPath, run.prNumber!);
         if (pr.merged) {
           await this.decide(run.id, 'approved');
-          await this.prisma.run.update({ where: { id: run.id }, data: { state: 'merged', mergedSha: pr.merge_commit_sha } });
+          await this.prisma.run.update({ where: { id: run.id }, data: { state: 'merged', mergedSha: pr.merge_commit_sha, mergedAt: new Date() } });
           await this.emit(run.id, { type: 'status', step: 'merged', detail: 'merged on GitHub' });
           continue;
         }
