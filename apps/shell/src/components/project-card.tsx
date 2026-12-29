@@ -8,9 +8,12 @@ import type { Project, ProjectEnv } from "@/lib/api";
 
 function EnvStatus({ env }: { env: ProjectEnv }) {
   return (
-    <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+    <span
+      className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+      title={env.hosted ? `Live on AWS: ${env.url}` : `Local, port ${env.port}`}
+    >
       <span className={`size-2 rounded-full ${env.up ? "bg-emerald-500" : "bg-muted-foreground/30"}`} />
-      {env.name} :{env.port}
+      {env.hosted ? `${env.name} · AWS` : `${env.name} :${env.port}`}
     </span>
   );
 }

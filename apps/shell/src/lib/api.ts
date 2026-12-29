@@ -45,8 +45,11 @@ export interface Me {
 export interface ProjectEnv {
   name: "prod" | "qa";
   port: number;
+  /** The live AWS address once Publish has released this env; otherwise localhost:port. */
   url: string;
   up: boolean;
+  /** True when url points at the env's release on AWS. */
+  hosted: boolean;
 }
 
 export interface Project {

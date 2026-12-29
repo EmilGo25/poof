@@ -353,3 +353,8 @@ Implementation decisions made while building phase 0:
 - The pilot's second run opened proposal PR #4, then Preview failed: `poof.yaml is invalid: name: Invalid input: expected string, received undefined`.
 - form-filler had no poof.yaml, so the agent created one with only a `deploy:` section, as the prompt asks. Preview validated it against the full manifest schema, where `name` is required. Publish never uses `name`: the uploaded spec takes the project's slug.
 - Preview now reads only the `deploy:` section (`parseDeploySection` in `@poof/manifest`), with unit tests. The e2e fixture is now a deploy-only file, so the tests cover what the agent actually writes.
+
+### Gateway links go to AWS once a project is live (2026-12-29)
+- form-filler is the first project published to prod. The gateway card still opened `localhost:<port>`.
+- The project list now returns an environment's CloudFront address, marked `hosted`, once Publish has a live release there. Until then it keeps the local port and its port probe. The card shows `prod · AWS` instead of `prod :<port>`, and Open and QA follow the same links.
+- A live release counts as up. The page doesn't probe CloudFront on every load: the release's own health check and the host's heal timer cover that.
