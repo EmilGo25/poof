@@ -22,9 +22,11 @@ import {
   controlPolicyName,
   platformOriginSecretName,
   platformParamPrefix,
+  projectLogGroupName,
   projectStackName,
   SNAPSHOT_TAG,
 } from '../../projects/lib/names.js';
+import { containerLogGroup } from './logging.js';
 
 export interface PoofProjectsStackProps extends StackProps {
   stage: 'dev' | 'prod';
@@ -133,6 +135,8 @@ export class PoofProjectsStack extends Stack {
       }),
     );
     backups.grantPut(role, 'postgres/*');
+    // Docker on the host ships the logs, so project containers need no AWS access for it.
+    containerLogGroup(this, projectLogGroupName(stage), ephemeral).grantWrite(role);
 
     const bundle = new Asset(this, 'Bundle', { path: fileURLToPath(new URL('../../projects-host', import.meta.url)) });
     role.addToPolicy(

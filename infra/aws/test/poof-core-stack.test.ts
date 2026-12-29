@@ -252,6 +252,26 @@ describe('PoofCoreStack monitoring', () => {
     expect(JSON.stringify(t.findResources('Custom::LogRetention'))).toContain('"RetentionInDays":30');
   });
 
+  it('keeps container logs 30 days and lets the host only add to them', () => {
+    t.hasResourceProperties('AWS::Logs::LogGroup', { LogGroupName: '/poof/dev/host', RetentionInDays: 30 });
+    const statements = Object.values(t.findResources('AWS::IAM::Policy')).flatMap((p) => p.Properties.PolicyDocument.Statement);
+    const logs = statements.filter((s) => JSON.stringify(s.Resource).includes('ContainerLogs'));
+    expect(logs.map((s) => s.Action)).toEqual([['logs:CreateLogStream', 'logs:PutLogEvents']]);
+  });
+
+  it('alarms on API error lines only, not on what Caddy or Postgres write', () => {
+    t.hasResourceProperties('AWS::Logs::MetricFilter', {
+      FilterPattern: '{ $.service = "api" && $.level = "error" }',
+      MetricTransformations: [Match.objectLike({ MetricNamespace: 'Poof', MetricName: 'ApiErrors-dev' })],
+    });
+    expect(byName('poof-dev-api-errors')).toMatchObject({ MetricName: 'ApiErrors-dev', Threshold: 1, TreatMissingData: 'notBreaching' });
+  });
+
+  it('has an errors dashboard; published projects appear on it only when the platform exists', () => {
+    t.hasResourceProperties('AWS::CloudWatch::Dashboard', { DashboardName: 'poof-dev-errors' });
+    expect(JSON.stringify(t.findResources('AWS::CloudWatch::Dashboard'))).not.toContain('/poof-projects/dev/apps');
+  });
+
   it('protects the host from termination without touching its disk mapping (no replacement)', () => {
     t.hasResourceProperties('AWS::EC2::Instance', { DisableApiTermination: true });
     const [instance] = Object.values(t.findResources('AWS::EC2::Instance'));

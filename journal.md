@@ -358,3 +358,15 @@ Implementation decisions made while building phase 0:
 - form-filler is the first project published to prod. The gateway card still opened `localhost:<port>`.
 - The project list now returns an environment's CloudFront address, marked `hosted`, once Publish has a live release there. Until then it keeps the local port and its port probe. The card shows `prod · AWS` instead of `prod :<port>`, and Open and QA follow the same links.
 - A live release counts as up. The page doesn't probe CloudFront on every load: the release's own health check and the host's heal timer cover that.
+
+### Production logs in CloudWatch (D38) (2026-12-29)
+- Asked: a logging platform to track and debug production errors, with SigNoz as the candidate.
+- Found: container logs lived only on the two hosts, and a deploy deleted those of the release it replaced. Failed runs and publish stages were stored in the database but never logged, and 5xx `HttpException`s weren't logged either.
+- Decided: CloudWatch, not SigNoz. SigNoz needs at least 4 GB of memory (the hosts have 2 GB) and brings its own ClickHouse and Postgres; its cloud starts at $49/month. Current log volume is a few MB a month, inside CloudWatch's free allowance. Revisit with several busy projects, or when requests need tracing across services.
+- Owner's choice: 30-day retention, so "top errors" reaches back 30 days, not 3 months.
+- Built:
+  - Docker's `awslogs` driver on both hosts, non-blocking. Checked locally that containers start and `docker logs` works with CloudWatch unreachable.
+  - JSON logs in the hosted API, with `errorType`, `fingerprint`, route, project, run and request id. Local development keeps the readable logger.
+  - Alarm on API errors, and an errors dashboard.
+- Caddy's error lines include request headers, so they would have copied the origin secret into CloudWatch. Both Caddy configs now drop headers and query strings.
+- The first deploy restarts Poof's Postgres once (cleanly) to move its logs. Running project databases are left alone.

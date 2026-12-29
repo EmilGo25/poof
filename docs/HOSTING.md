@@ -65,6 +65,7 @@ Alerts go to the SNS topic `poof-alerts-<stage>`. Subscribe once: `scripts/subsc
 | `poof-<stage>-host-instance-check` | The OS stops responding for 3 minutes | Reboot |
 | `poof-<stage>-host-system-check` | AWS hardware fails for 2 minutes | Recover onto healthy hardware (same disk, IP and ID) |
 | `poof-<stage>-factory-{systemerrors,errors,throttles}` | The factory runtime reports any in 5 minutes | — |
+| `poof-<stage>-api-errors` | Poof's API logs an error: a 5xx response, a crash, a failed run or a failed publish stage | — |
 | `poof-<stage>-snapshot-failed` | A host snapshot fails | — |
 | `poof-<stage>-snapshots-stalled` | No host snapshot completes in 3 hours (policy disabled or stuck) | — |
 
@@ -72,11 +73,34 @@ You get a second email when an alarm returns to OK. On the host, Docker health c
 
 **Termination protection** is on, and the root disk survives termination. The disk setting is applied once from the owner's machine (`scripts/deploy-host.sh` does it when run locally, or `aws ec2 modify-instance-attribute --instance-id <id> --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"DeleteOnTermination":false}}]'`). CI only checks it and warns. To really remove the host, first turn protection off (EC2 console → instance → Actions → Instance settings → Change termination protection), and delete the leftover volume afterwards.
 
+## Logs and errors (D38)
+
+Container logs go to CloudWatch and are kept 30 days, across deploys.
+
+| Log group | Streams |
+|---|---|
+| `/poof/<stage>/host` | `api`, `shell`, `caddy`, `postgres` |
+| `/poof-projects/<stage>/apps` | `<project>/<env>/app`, `<project>/<env>/db`, `caddy` |
+
+Start with the CloudWatch dashboard `poof-<stage>-errors`: the most frequent API errors, the latest ones, and lines from published projects that look like errors. The same ranking in Logs Insights, on `/poof/<stage>/host`:
+
+```
+filter service = "api" and level = "error"
+| stats count(*) as times, min(@timestamp) as firstSeen, max(@timestamp) as lastSeen, latest(message) as example by errorType, route, stage, fingerprint
+| sort times desc
+| limit 20
+```
+
+To follow one request, filter on `requestId`, which the API also returns as the `X-Request-Id` header. Failed runs carry `runId` and `project`.
+
+- Published projects log in their own format, and whatever they print is stored. An app that prints a secret puts it in CloudWatch.
+- A project database that was already running when D38 was deployed keeps its logs on the host until its container is next created.
+
 ## Operating
 
 | Task | How |
 |---|---|
-| Logs | Session Manager, then `sudo docker logs --tail 100 poof-api` (or `poof-shell`, `poof-caddy`, `poof-postgres`) |
+| Logs | See [Logs and errors](#logs-and-errors-d38). On the host: Session Manager, then `sudo docker logs --tail 100 poof-api` (or `poof-shell`, `poof-caddy`, `poof-postgres`) |
 | Restart | `sudo systemctl restart poof` |
 | Manual backup | `sudo /opt/poof/current/backup.sh` |
 | Restore | See [Restore](#restore) |

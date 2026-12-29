@@ -26,6 +26,9 @@ export const controlPolicyName = (stage: string) => `poof-projects-control-${sta
 /** Written by Poof after each release; the project site check only probes released environments. */
 export const releaseParam = (stage: string, project: string, env: string) =>
   `${projectParamPrefix(stage, project)}/${env}/release`;
+/** Container logs (D38): Poof's own host, and the projects host (streams `<project>/<env>/<app|db>`). */
+export const hostLogGroupName = (stage: string) => `/poof/${stage}/host`;
+export const projectLogGroupName = (stage: string) => `/poof-projects/${stage}/apps`;
 /** Tag that ties every resource (and its cost) to one project. */
 export const PROJECT_TAG = 'poof:project';
 /** CloudFront tells the host's Caddy which project and environment a request is for. */

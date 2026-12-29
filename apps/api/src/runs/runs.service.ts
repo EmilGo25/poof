@@ -122,7 +122,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
     });
     const branch = `poof/${run.id.slice(0, 8)}`;
     await this.prisma.run.update({ where: { id: run.id }, data: { branch } });
-    void this.execute(run.id).catch((e) => this.log.error(`run ${run.id} crashed: ${(e as Error).message}`));
+    void this.execute(run.id).catch((e) => this.log.error({ err: e, runId: run.id, project: project.slug }));
     return { ...run, branch };
   }
 
@@ -142,6 +142,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
       await this.emit(id, { type: 'status', step: 'merged', detail: sha });
     } catch (e) {
       // Merge failed (conflict, branch protection …): back to the gate so the owner can act.
+      this.log.warn({ err: e, runId: id });
       await this.prisma.run.update({ where: { id }, data: { state: 'awaiting_code_approval' } });
       await this.prisma.approval.create({ data: { runId: id, gate: 'code' } });
       await this.emit(id, { type: 'error', message: `Merge failed: ${(e as Error).message}` });
@@ -214,6 +215,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
     } catch (e) {
       if (abort.signal.aborted) return; // cancelled by reject()
       const message = (e as Error).message;
+      this.log.error({ err: e, runId, project: run.project.slug });
       await this.emit(runId, { type: 'error', message });
       await this.prisma.run.update({ where: { id: runId }, data: { state: 'failed', error: message } });
     } finally {
@@ -232,6 +234,8 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
     } else if (e.outcome === 'no_changes') {
       await this.prisma.run.update({ where: { id: runId }, data: { ...common, state: 'no_changes' } });
     } else {
+      // The agent finished but its change didn't work out: worth counting, not an error in Poof.
+      this.log.warn({ message: 'the agent run ended without a usable change', runId });
       await this.prisma.run.update({ where: { id: runId }, data: { ...common, state: 'failed', error: e.summary } });
     }
   }
@@ -263,7 +267,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
           await this.emit(run.id, { type: 'status', step: 'checks', detail: checks });
         }
       } catch (e) {
-        this.log.warn(`polling PR for run ${run.id}: ${(e as Error).message}`);
+        this.log.warn({ err: e, runId: run.id });
       }
     }
   }

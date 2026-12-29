@@ -1,16 +1,18 @@
 import { CfnOutput, Duration, Fn, RemovalPolicy, Stack, Tags } from 'aws-cdk-lib';
-import { SNAPSHOT_TAG } from '../../projects/lib/names.js';
+import { hostLogGroupName, SNAPSHOT_TAG } from '../../projects/lib/names.js';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import type { LogGroup } from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import { Construct } from 'constructs';
 import { fileURLToPath } from 'node:url';
+import { containerLogGroup } from './logging.js';
 
 export interface PoofHostProps {
   stage: 'dev' | 'prod';
@@ -32,6 +34,8 @@ export class PoofHost extends Construct {
   readonly distribution: cloudfront.Distribution;
   readonly instance: ec2.Instance;
   readonly instanceArn: string;
+  /** Logs of every container on the host (D38). */
+  readonly logGroup: LogGroup;
 
   constructor(scope: Construct, id: string, props: PoofHostProps) {
     super(scope, id);
@@ -107,6 +111,8 @@ export class PoofHost extends Construct {
     repos.forEach((r) => r.grantPull(role));
     [dbPassword, originSecret, githubApp].forEach((s) => s.grantRead(role));
     backups.grantPut(role, 'postgres/*');
+    this.logGroup = containerLogGroup(this, hostLogGroupName(stage), ephemeral);
+    this.logGroup.grantWrite(role);
     role.addToPolicy(
       new iam.PolicyStatement({
         actions: ['ssm:GetParameter'],

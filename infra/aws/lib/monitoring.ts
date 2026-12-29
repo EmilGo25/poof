@@ -8,11 +8,14 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import { Construct } from 'constructs';
+import { errorsDashboard } from './logging.js';
 
 export interface PoofMonitoringProps {
   stage: 'dev' | 'prod';
   factoryRuntime?: { arn: string; id: string };
-  host?: { instanceId: string; url: string };
+  host?: { instanceId: string; url: string; logGroup: logs.ILogGroup };
+  /** Name of the published projects' log group, when the projects platform exists (D37). */
+  projectLogs?: string;
 }
 
 const NAMESPACE = 'Poof';
@@ -23,6 +26,7 @@ const NAMESPACE = 'Poof';
  *   - host: reboot on instance status-check failure, recover on system status-check failure
  *   - site: an outside-in health check of https://<CloudFront>/api/health every 5 minutes
  *   - factory: AgentCore runtime system errors, errors and throttles
+ *   - API errors: any error line from the API, and the errors dashboard (D38)
  *   - logs: 30-day retention on the runtime's log groups (AgentCore creates them, never expiring)
  */
 export class PoofMonitoring extends Construct {
@@ -132,6 +136,31 @@ exports.handler = async () => {
           treatMissingData: cloudwatch.TreatMissingData.BREACHING,
         }),
       );
+    }
+
+    if (props.host) {
+      const { logGroup } = props.host;
+      // Only the API: Caddy also writes level=error, for every request it can't pass on during a deploy.
+      const apiErrors = new logs.MetricFilter(this, 'ApiErrorLines', {
+        logGroup,
+        filterPattern: logs.FilterPattern.literal('{ $.service = "api" && $.level = "error" }'),
+        metricNamespace: NAMESPACE,
+        metricName: `ApiErrors-${stage}`,
+        metricValue: '1',
+      });
+      alarm(
+        'ApiErrors',
+        new cloudwatch.Alarm(this, 'ApiErrors', {
+          alarmName: `poof-${stage}-api-errors`,
+          alarmDescription: `Poof's API logged an error; see the poof-${stage}-errors dashboard`,
+          metric: apiErrors.metric({ statistic: 'Sum', period: Duration.minutes(5) }),
+          threshold: 1,
+          evaluationPeriods: 1,
+          comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        }),
+      );
+      errorsDashboard(this, { stage, hostLogs: logGroup.logGroupName, projectLogs: props.projectLogs });
     }
 
     if (props.factoryRuntime) {
