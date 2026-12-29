@@ -307,12 +307,13 @@ function SecretsCard({ slug, secrets, onSaved }: { slug: string; secrets: Publis
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  async function save(name: string) {
-    setBusy(name);
+  async function save(name: string, env?: "qa") {
+    const key = env ? `${env}/${name}` : name;
+    setBusy(key);
     setError(null);
     try {
-      await api(`/projects/${slug}/secrets/${name}`, { method: "PUT", body: JSON.stringify({ value: values[name] }) });
-      setValues((v) => ({ ...v, [name]: "" }));
+      await api(`/projects/${slug}/secrets/${name}`, { method: "PUT", body: JSON.stringify({ value: values[key], env }) });
+      setValues((v) => ({ ...v, [key]: "" }));
       onSaved();
     } catch (e) {
       setError((e as Error).message);
@@ -320,6 +321,26 @@ function SecretsCard({ slug, secrets, onSaved }: { slug: string; secrets: Publis
       setBusy(null);
     }
   }
+
+  const field = (name: string, isSet: boolean, env?: "qa") => {
+    const key = env ? `${env}/${name}` : name;
+    return (
+      <>
+        <input
+          type="password"
+          autoComplete="off"
+          aria-label={env ? `${name}, QA only` : name}
+          value={values[key] ?? ""}
+          onChange={(e) => setValues((v) => ({ ...v, [key]: e.target.value }))}
+          placeholder={isSet ? "Replace value" : "Value"}
+          className="min-w-40 flex-1 rounded-md border bg-transparent px-2 py-1 text-sm outline-none focus:ring-2 focus:ring-ring/50"
+        />
+        <Button size="sm" variant="outline" disabled={!values[key] || busy !== null} onClick={() => save(name, env)}>
+          {busy === key ? "Saving…" : "Save"}
+        </Button>
+      </>
+    );
+  };
 
   return (
     <Card>
@@ -329,32 +350,46 @@ function SecretsCard({ slug, secrets, onSaved }: { slug: string; secrets: Publis
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
-        <p className="text-muted-foreground">Stored in AWS Secrets Manager. Poof never shows a value again; setting one replaces it.</p>
+        <p className="text-muted-foreground">
+          Stored in AWS Secrets Manager. Poof never shows a value again; setting one replaces it. QA uses the same value as
+          prod unless you give it its own. A new value is used from the next release.
+        </p>
         {error && <p className="rounded-md bg-destructive/10 px-3 py-2 text-destructive">{error}</p>}
-        <ul className="space-y-2">
+        <ul className="space-y-4">
           {secrets.map((s) => (
-            <li key={s.name} className="flex flex-wrap items-center gap-2">
-              <span className="w-48 truncate font-mono text-xs">{s.name}</span>
-              {s.set ? (
-                <Badge variant="secondary">
-                  <CheckCircle2 /> set {s.setAt && when(s.setAt)}
-                </Badge>
-              ) : (
-                <Badge variant="outline">
-                  <Circle /> missing
-                </Badge>
-              )}
-              <input
-                type="password"
-                autoComplete="off"
-                value={values[s.name] ?? ""}
-                onChange={(e) => setValues((v) => ({ ...v, [s.name]: e.target.value }))}
-                placeholder={s.set ? "Replace value" : "Value"}
-                className="min-w-40 flex-1 rounded-md border bg-transparent px-2 py-1 text-sm outline-none focus:ring-2 focus:ring-ring/50"
-              />
-              <Button size="sm" variant="outline" disabled={!values[s.name] || busy !== null} onClick={() => save(s.name)}>
-                {busy === s.name ? "Saving…" : "Save"}
-              </Button>
+            <li key={s.name} className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="w-48 truncate font-mono text-xs">{s.name}</span>
+                {s.set ? (
+                  <Badge variant="secondary">
+                    <CheckCircle2 /> set {s.setAt && when(s.setAt)}
+                  </Badge>
+                ) : (
+                  <Badge variant="outline">
+                    <Circle /> missing
+                  </Badge>
+                )}
+                {field(s.name, s.set)}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="w-48 pl-4 text-xs text-muted-foreground">QA only</span>
+                {s.qaAvailable ? (
+                  <>
+                    {s.qaSetAt ? (
+                      <Badge variant="secondary">
+                        <CheckCircle2 /> set {when(s.qaSetAt)}
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline">
+                        <Circle /> same as prod
+                      </Badge>
+                    )}
+                    {field(s.name, !!s.qaSetAt, "qa")}
+                  </>
+                ) : (
+                  <span className="text-xs text-muted-foreground">Available after the app&apos;s next release.</span>
+                )}
+              </div>
             </li>
           ))}
         </ul>

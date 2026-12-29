@@ -38,7 +38,7 @@ Poof is a **personal gateway and software factory for private AI projects**.
 | D17 | **Chat orchestrator = LangGraph (Python)** on AgentCore Runtime | The factory stays on the Claude Agent SDK. The chat model is **Claude via Bedrock**, not the subscription (§5.3). |
 | D18 | **Pilot project: form-filler** | Phases 1–3 are validated end to end on it (§11). |
 | D19 | **Chat model = Claude on Bedrock** (`ChatBedrockConverse`) | Uses the runtime's IAM role. Bedrock model access must be enabled in the region. |
-| D20 | **Project secrets: QA and prod share keys for now** (e.g. one `ANTHROPIC_API_KEY`) | The `~/.poof/secrets/<project>/<env>.env` layout already supports separate keys later with no design change. |
+| D20 | **Project secrets: QA and prod share keys for now** (for published apps, D41 adds optional QA values) (e.g. one `ANTHROPIC_API_KEY`) | The `~/.poof/secrets/<project>/<env>.env` layout already supports separate keys later with no design change. |
 | D21 | **form-filler ports:** prod `:3010`, QA `:3011`, `:3000` left for dev | — |
 | D24 | **Phase 1 worker transport = SSE over `/invocations`**, not WebSocket | One-way event stream is enough while there are no mid-run human prompts. The agent runs with a fixed tool allowlist (`dontAsk`), not interactive `canUseTool` approvals. WebSocket comes with plan/permission gates. |
 | D25 | **Claude token in AWS Secrets Manager** (`poof/<stage>/claude-oauth-token`), not the AgentCore Identity vault | Simpler for one owner: Poof writes it (PutSecretValue), only the runtime role reads it. Revisit if Poof gets other users. |
@@ -57,6 +57,7 @@ Poof is a **personal gateway and software factory for private AI projects**.
 | D38 | **Production logs in CloudWatch, 30 days** (§8.5): Docker on both hosts ships container logs to `/poof/<stage>/host` and `/poof-projects/<stage>/apps`. The hosted API logs JSON; every 5xx, failed run and failed publish stage has an `errorType` and a `fingerprint` to group by. The dashboard `poof-<stage>-errors` ranks them, and the alarm `poof-<stage>-api-errors` mails the owner | Before this, a deploy deleted the logs of the release it replaced. Chosen over self-hosted SigNoz (needs a 4 GB server of its own, about $31/month, plus ClickHouse and Postgres to operate) and SigNoz Cloud (from $49/month): current volume fits CloudWatch's free allowance. No request tracing or browser errors yet. |
 | D39 | **Publish checks that an app logs its critical and high failures** (§4.6): the proposal agent reviews the server code, adds missing logging in the proposal PR and reports each failure point as logged, added or missing. The Log check stage reads the report and shows it on Approval; gaps are a warning, not a block | Poof can only collect what an app prints (D38), so an error that is caught and dropped is invisible in production. Owner's choice: warn, because the report is an agent's judgement and a false alarm shouldn't stop a release. First publish only; later merges run no agent. |
 | D40 | **Self-healing for published projects, with one review at the end** (§4.7, first part built: detection, the Fixes page and "Fix this"): an `incidents` module in Poof's API, not a separate service, groups production errors into incidents and starts a fix run for each. The fix is proven by a test, released to QA from its PR branch, and waits for one owner approval that merges it and promotes the same image. A Fixes page shows every incident and attempt | For incident runs only, one approval replaces the code gate (D27) and the prod gate (D12); prod still always needs the owner. Starting fixes without a click waits for restricted worker egress (closes part of D33) and separate QA secrets (changes D20). Poof itself is out of scope: D36 covers it. |
+| D41 | **Optional QA-only secret values for published projects** (extends D20): every secret name has a second Secrets Manager secret for QA; until the owner sets it, QA uses the shared value | Self-healing (D40) will run fixes on QA before the review, and unreviewed code must not hold prod keys. A fix may skip the pre-QA review only when all of the app's QA values are set. |
 | D22 | **AWS region `eu-north-1`**, profile `poof` (new AWS experience project, FREE plan, $100 credits; Bedrock, AgentCore, ECR, S3, CodeBuild, CloudFormation, Secrets Manager, KMS and CloudWatch are all on the free-plan list) | All AWS resources go there. Other regions are blocked by an organization policy. Bedrock Claude via `eu.*` inference profiles. |
 
 ## 2. Prior art: what we borrow
@@ -410,7 +411,7 @@ The flow lives in an `incidents` module in Poof's API. It needs the same databas
 
 **Before fixes start without a click.** App visitors can write text that ends up in logs, so it can reach the agent:
 * the worker's egress is restricted to the services it needs, and log content is marked as untrusted data;
-* QA gets its own secrets, because unreviewed code runs there.
+* QA gets its own secrets, because unreviewed code runs there (built, D41; the owner sets the values per app).
 
 Until both are in place, the owner starts each fix with a "Fix this" button.
 

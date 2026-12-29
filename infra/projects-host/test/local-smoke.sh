@@ -16,11 +16,12 @@ rm -rf "$W/state" "$W/backups" "$W/health-events"
 
 mkdir -p "$W/params/demo" "$W/params/platform" "$W/secrets/demo/qa" "$W/secrets/demo/prod" "$W/secrets/platform" "$W/app"
 echo "origin-test-secret" > "$W/secrets/platform/origin-secret"
-echo "s3cret-value" > "$W/secrets/demo/API_KEY"
+echo "s3cret-value" > "$W/secrets/demo/API_KEY"; rm -f "$W/secrets/demo/qa/API_KEY"
+echo "other-shared" > "$W/secrets/demo/OTHER_KEY"; echo "poof:not-set" > "$W/secrets/demo/qa/OTHER_KEY"
 echo "qa-db-pass" > "$W/secrets/demo/qa/db-password"
 echo "prod-db-pass" > "$W/secrets/demo/prod/db-password"
 cat > "$W/params/demo/spec" <<'JSON'
-{"project":"demo","services":[{"name":"web","port":8080,"health":"/health","memory":128,"env":{"GREETING":"hi there"},"secrets":["API_KEY"],"migrate":"test -n \"$DATABASE_URL\" && echo migrated"}],"postgres":{"version":17}}
+{"project":"demo","services":[{"name":"web","port":8080,"health":"/health","memory":128,"env":{"GREETING":"hi there"},"secrets":["API_KEY","OTHER_KEY"],"migrate":"test -n \"$DATABASE_URL\" && echo migrated"}],"postgres":{"version":17}}
 JSON
 
 # A tiny app: busybox httpd serving its version, and /health only when HEALTHY isn't "no".
@@ -58,7 +59,11 @@ envs="$(docker exec "$(docker ps -q --filter label=poof.project=demo --filter la
 grep -q '^API_KEY=s3cret-value$' <<<"$envs" && grep -q '^GREETING=hi there$' <<<"$envs" && grep -q '^DATABASE_URL=postgresql://app:qa-db-pass@proj-demo-qa-db:5432/app$' <<<"$envs" \
   && pass "env, secret and DATABASE_URL reach the app" || fail "env: $envs"
 
+grep -q '^OTHER_KEY=other-shared$' <<<"$envs" && pass "an unset QA secret uses the shared value" || fail "env: $envs"
+
+echo "qa-only-value" > "$W/secrets/demo/qa/API_KEY"
 run release.sh demo qa v2 | tail -1
+grep -q '^API_KEY=qa-only-value$' "$W/state/projects/demo/qa/app.env" && pass "qa gets its own secret once set" || fail "qa API_KEY"
 [ "$(body demo.qa)" = v2 ] && pass "qa serves v2" || fail "qa body after v2: $(body demo.qa)"
 [ "$(docker ps -q --filter label=poof.project=demo --filter label=poof.env=qa --filter label=poof.role=app | wc -l | tr -d ' ')" = 1 ] \
   && pass "old container removed" || fail "old container left"
@@ -67,6 +72,7 @@ if run release.sh demo qa bad >/dev/null 2>&1; then fail "bad release succeeded"
 [ "$(body demo.qa)" = v2 ] && pass "qa still serves v2 after the failed release" || fail "after bad: $(body demo.qa)"
 
 run release.sh demo prod v2 | tail -1
+grep -q '^API_KEY=s3cret-value$' "$W/state/projects/demo/prod/app.env" && pass "prod keeps the shared secret" || fail "prod API_KEY"
 [ "$(body demo.prod)" = v2 ] && pass "prod serves v2" || fail "prod: $(body demo.prod)"
 ls "$W"/backups/postgres/demo/prod/pre-migrate-v2-*.sql.gz >/dev/null 2>&1 && pass "prod backed up before migrating" || fail "no pre-migrate backup"
 [ "$(body demo.qa)" = v2 ] && pass "qa unaffected by prod" || fail "qa after prod"

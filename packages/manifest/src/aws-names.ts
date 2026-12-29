@@ -10,6 +10,11 @@ export const projectRepoName = (stage: string, project: string) => `poof-proj-${
 
 /** Secrets Manager: `poof-projects/<stage>/<project>/<NAME>`, and per environment for Poof-made ones. */
 export const projectSecretPrefix = (stage: string, project: string) => `poof-projects/${stage}/${project}`;
+/**
+ * What a QA secret (`.../<project>/qa/<NAME>`) holds until the owner sets it. The projects host then
+ * uses the shared value (D41); infra/projects-host/lib.sh has the same text.
+ */
+export const QA_SECRET_UNSET = 'poof:not-set';
 /** SSM: `/poof-projects/<stage>/<project>/...` */
 export const projectParamPrefix = (stage: string, project: string) => `/poof-projects/${stage}/${project}`;
 

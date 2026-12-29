@@ -46,7 +46,7 @@ ENVFILE="$DATA/app.env"
   echo "PORT=$PORT"; echo "POOF_ENV=$ENV"; echo "POOF_PROJECT=$PROJECT"; echo "POOF_RELEASE=$TAG"
   q '.services[0].env // {} | to_entries[] | "\(.key)=\(.value)"'
   for s in $(q '.services[0].secrets // [] | .[]'); do
-    v="$(secret "$PROJECT/$s")"
+    v="$(app_secret "$PROJECT" "$ENV" "$s")"
     [[ "$v" != *$'\n'* ]] || die "secret $s has a line break; env files can't hold it"
     echo "$s=$v"
   done
