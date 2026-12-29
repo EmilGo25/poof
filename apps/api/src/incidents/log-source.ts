@@ -14,7 +14,7 @@ export interface ProjectLogEvent {
 export interface ProjectLogs {
   /**
    * Every line in [from, to), oldest first per stream: the projects host's, and the prod logs of
-   * the projects in `onLambda` (D42). `truncated` when there were more than one read allows.
+   * the projects in `onLambda` (D43). `truncated` when there were more than one read allows.
    */
   read(from: Date, to: Date, onLambda: string[]): Promise<{ events: ProjectLogEvent[]; truncated: boolean }>;
 }

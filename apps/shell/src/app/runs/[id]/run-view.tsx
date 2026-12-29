@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, CheckCircle2, CircleAlert, ExternalLink, GitPullRequest, KeyRound, Terminal, Wrench, XCircle } from "lucide-react";
+import { ProofResult } from "@/components/proof-result";
+import { Clips } from "@/components/clips";
 import { GatedPage } from "@/components/gated-page";
 import { isActive, RunStateBadge } from "@/components/run-state-badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -56,6 +58,25 @@ function EventRow({ e }: { e: RunEvent }) {
             </summary>
             <pre className="mt-2 max-h-80 overflow-auto rounded-lg bg-muted p-3 text-xs">{e.output || "(no output)"}</pre>
           </details>
+        </li>
+      );
+    case "proof":
+      return (
+        <li className="flex gap-3 text-sm">
+          {meta}
+          <ProofResult proof={e} />
+        </li>
+      );
+    case "clip":
+    case "no_clip":
+      return (
+        <li className="flex gap-3 text-sm">
+          {meta}
+          <span className="min-w-0 break-words whitespace-pre-wrap text-muted-foreground">
+            {e.type === "no_clip"
+              ? `No clip: ${e.reason}`
+              : `Recorded ${e.version === "old" ? "the error on the old code" : "the same steps with the fix"}${e.problems.length ? `: ${e.problems.join(" · ")}` : ""}`}
+          </span>
         </li>
       );
     case "phase_result":
@@ -112,7 +133,7 @@ function RunDetail({ id }: { id: string }) {
       setEvents((prev) => [...prev, e]);
       if (e.type === "status" || e.type === "phase_result" || e.type === "error") load().catch(() => undefined);
     };
-    for (const t of ["status", "auth", "message", "action", "verify", "phase_result", "error"]) source.addEventListener(t, onEvent);
+    for (const t of ["status", "auth", "message", "action", "verify", "proof", "clip", "no_clip", "phase_result", "error"]) source.addEventListener(t, onEvent);
     return () => source.close();
   }, [id, load]);
 
@@ -135,6 +156,7 @@ function RunDetail({ id }: { id: string }) {
 
   if (!run) return <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-8 text-sm text-muted-foreground">{error ?? "Loading…"}</main>;
 
+  const clips = events.filter((e) => e.type === "clip");
   const awaiting = run.state === "awaiting_code_approval";
   const checks = { none: "No CI checks", pending: "CI running…", success: "CI passed", failure: "CI failed" }[run.checksState];
 
@@ -173,6 +195,7 @@ function RunDetail({ id }: { id: string }) {
           </CardHeader>
           <CardContent className="space-y-3">
             {run.summary && <p className="whitespace-pre-wrap text-sm">{run.summary}</p>}
+            {clips.length > 0 && <Clips runId={id} clips={clips} />}
             {run.prUrl && (
               <p className="flex flex-wrap items-center gap-3 text-sm">
                 <a href={run.prUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline underline-offset-4">

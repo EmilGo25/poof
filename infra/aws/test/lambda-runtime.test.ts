@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { appConfig, startCommand } from '../../lambda-runtime/pack.mjs';
 import { PoofProjectsStack } from '../lib/projects-platform.js';
 
-/** Starts and secrets of a published app on Lambda (D42), with the real bundled shim. */
+/** Starts and secrets of a published app on Lambda (D43), with the real bundled shim. */
 describe('startup shim', () => {
   let kit: string;
   let secretsManager: Server;

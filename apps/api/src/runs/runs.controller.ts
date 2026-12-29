@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, MessageEvent, Param, ParseUUIDPipe, Post, Query, Sse } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, MessageEvent, Param, ParseUUIDPipe, Post, Query, Sse, StreamableFile } from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { z } from 'zod';
 import { RunsService, type StreamItem } from './runs.service.js';
@@ -27,6 +27,15 @@ export class RunsController {
   @Get(':id')
   get(@Param('id', ParseUUIDPipe) id: string) {
     return this.runs.get(id);
+  }
+
+  /** The error on the old code (`old`) or the same steps with the fix (`fixed`), as recorded by the worker. */
+  @Get(':id/clips/:version')
+  @Header('Cache-Control', 'private, max-age=3600')
+  @Header('X-Content-Type-Options', 'nosniff')
+  async clip(@Param('id', ParseUUIDPipe) id: string, @Param('version') version: string) {
+    const { mime, data } = await this.runs.clip(id, version);
+    return new StreamableFile(data, { type: mime });
   }
 
   @Post(':id/approve')

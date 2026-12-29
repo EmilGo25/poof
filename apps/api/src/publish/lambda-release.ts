@@ -3,7 +3,7 @@ import type { JobStatus } from './cloud.js';
 
 export type LambdaEndpoint = 'live' | 'next';
 
-/** What a release of an app on Lambda needs from AWS (D42). Part of ProjectsCloud. */
+/** What a release of an app on Lambda needs from AWS (D43). Part of ProjectsCloud. */
 export interface LambdaCloud {
   /** Creates a revision from the package the build job uploaded. Returns its id. */
   createRevision(o: { project: string; env: DeployEnv; tag: string; spec: DeploySpec }): Promise<string>;

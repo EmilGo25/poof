@@ -54,7 +54,7 @@ const NAMESPACE = 'Poof';
  *    add Lambda packages
  *  - poof-projects-apply: runs cdk diff/deploy/destroy for one project stack (infra/projects)
  *    through poof-projects-cfn, a CloudFormation role limited to the catalog's resource types
- *  - for apps on Lambda (D42): the code bucket, the permissions boundary of their roles, and the
+ *  - for apps on Lambda (D43): the code bucket, the permissions boundary of their roles, and the
  *    CloudFront pieces they share
  *  - poof-projects-control: the managed policy Poof's API gets (start builds, read their logs,
  *    release to the host, set project secrets), attached by the core stack
@@ -75,7 +75,7 @@ export class PoofProjectsStack extends Stack {
     const platformSecrets = arn('secretsmanager', `secret:poof-projects/${stage}/platform/*`);
     const projectParams = arn('ssm', `parameter/poof-projects/${stage}/*`);
     const platformParams = arn('ssm', `parameter${params}/*`);
-    // Published apps on Lambda (D42): functions and roles share the poof-proj-<stage>- prefix.
+    // Published apps on Lambda (D43): functions and roles share the poof-proj-<stage>- prefix.
     const projectFunctions = [`web-function/poof-proj-${stage}-*`, `web-function/poof-proj-${stage}-*/*`].map((r) => arn('lambda', r));
     const projectRoles = `arn:aws:iam::${this.account}:role/poof-proj-${stage}-*`;
     const projectFunctionLogs = arn('logs', `log-group:/poof-projects/${stage}/lambda/*`);
@@ -401,7 +401,7 @@ SCRIPT`,
         // Only distributions the project stacks made, never Poof's own.
         conditions: { StringEquals: { 'aws:ResourceTag/poof:managed-by': 'poof-projects' } },
       }),
-      // Apps on Lambda (D42).
+      // Apps on Lambda (D43).
       new iam.PolicyStatement({
         sid: 'ProjectFunctions',
         actions: [
@@ -609,7 +609,7 @@ SCRIPT`,
           actions: ['ssm:SendCommand'],
           resources: [instanceArn, `arn:aws:ssm:${this.region}::document/AWS-RunShellScript`],
         }),
-        // Releases of apps on Lambda (D42): a new revision, checked through `next`, then `live`.
+        // Releases of apps on Lambda (D43): a new revision, checked through `next`, then `live`.
         new iam.PolicyStatement({
           sid: 'ReleaseToLambda',
           actions: [

@@ -661,7 +661,7 @@ describe('Publish (e2e)', () => {
     expect(await prisma.run.count({ where: { projectId: project.id } })).toBe(0);
   });
 
-  it('moves an app from ec2 to Lambda, one address at a time (D42)', async () => {
+  it('moves an app from ec2 to Lambda, one address at a time (D43)', async () => {
     const project = await prisma.project.create({
       data: { slug: 'mover', name: 'mover', repoPath: 'owner/mover', defaultBranch: 'main', manifest: { name: 'mover' }, publishState: 'published', releasedSha: SHA1, qaUrl: siteUrl, prodUrl: siteUrl },
     });

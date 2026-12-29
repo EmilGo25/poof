@@ -3,6 +3,8 @@ import { spawn } from 'node:child_process';
 export interface ExecResult {
   code: number;
   output: string;
+  /** Stopped because it ran too long. */
+  timedOut: boolean;
 }
 
 /** Replace every secret occurrence so tokens never reach events or logs. */
@@ -23,6 +25,7 @@ export function sh(
       cwd: opts.cwd,
       env: childEnv(opts.env),
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true, // its own process group, so a timeout also stops what the command started
     });
     let output = '';
     const onData = (d: Buffer) => {
@@ -31,14 +34,22 @@ export function sh(
     };
     child.stdout.on('data', onData);
     child.stderr.on('data', onData);
-    const timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs ?? 15 * 60_000);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        process.kill(-child.pid!, 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+    }, opts.timeoutMs ?? 15 * 60_000);
     child.on('error', (e) => {
       clearTimeout(timer);
       reject(e);
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolve({ code: code ?? 1, output: redact(output, opts.secrets ?? []) });
+      resolve({ code: code ?? 1, output: redact(output, opts.secrets ?? []), timedOut });
     });
   });
 }
@@ -51,6 +62,7 @@ export function sh(
 export function childEnv(extra?: NodeJS.ProcessEnv, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: '0', CI: '1', ...extra };
   delete env.NODE_ENV;
+  delete env.PLAYWRIGHT_BROWSERS_PATH; // the worker's own browser, not the project's
   // The repo's scripts and every dependency's install script run here. They must not inherit
   // the runtime role's AWS credentials (which can read Poof's secrets) or any other token.
   for (const k of Object.keys(env)) if (isCredentialVar(k)) delete env[k];

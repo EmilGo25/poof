@@ -111,6 +111,7 @@ model Run {
   createdAt   DateTime   @default(now())
   updatedAt   DateTime   @updatedAt
   events      RunEvent[]
+  clips       RunClip[]
   approvals   Approval[]
   stages      RunStage[]
   /// The production error this run tries to fix (D40): one run per attempt.
@@ -123,6 +124,20 @@ model Run {
   @@index([state])
   @@index([incidentId])
   @@map("runs")
+}
+
+/// A recording of the error a fix run replayed (D42): on the old code and with the fix.
+/// What it shows is in the run's `clip` events. At most 3 MB each.
+model RunClip {
+  runId   String
+  run     Run    @relation(fields: [runId], references: [id], onDelete: Cascade)
+  /// old | fixed
+  version String
+  mime    String
+  data    Bytes
+
+  @@id([runId, version])
+  @@map("run_clips")
 }
 
 model RunEvent {
@@ -214,7 +229,7 @@ model Release {
   imageTag  String
   sha       String
   runId     String?
-  /// lambda | ec2: what it was built for and ran on (D42)
+  /// lambda | ec2: what it was built for and ran on (D43)
   runtime   String   @default("ec2")
   /// live | superseded | failed
   status    String

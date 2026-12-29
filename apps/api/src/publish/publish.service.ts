@@ -67,7 +67,7 @@ interface StageExt {
   prNumber?: number;
   summary?: string;
   attempts?: number;
-  /** Release of an app on Lambda (D42). */
+  /** Release of an app on Lambda (D43). */
   lambda?: LambdaReleaseState;
   /** The release itself is done; the address is moving to its runtime. */
   released?: boolean;
@@ -262,7 +262,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     });
     if (!target || target.status === 'failed')
       throw new NotFoundException('No such successful release');
-    // An image can't run on Lambda, nor a Lambda package on the host (D42).
+    // An image can't run on Lambda, nor a Lambda package on the host (D43).
     const live = await this.liveRuntime(project.id, env);
     if (live && live !== target.runtime)
       throw new ConflictException(
@@ -1063,7 +1063,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
       if (r.status !== 'passed') return r;
       output = r.output;
     }
-    // Moving to another runtime: the address follows only now that the app runs there (D42).
+    // Moving to another runtime: the address follows only now that the app runs there (D43).
     const from = await this.liveRuntime(run.projectId, env);
     if (from && from !== runtime) {
       if (!ext.switchBuildId) {
@@ -1233,7 +1233,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     const slug = run.project.slug;
     if (!PUBLISHABLE.test(slug))
       return { status: 'failed', detail: 'invalid project name' };
-    // An app that only ever ran on Lambda has nothing on the host (D42).
+    // An app that only ever ran on Lambda has nothing on the host (D43).
     if (
       data.spec &&
       runtimeOf(data.spec) === 'lambda' &&

@@ -38,7 +38,7 @@ export interface ProjectStackProps extends StackProps {
   spec: DeploySpec;
   /**
    * Which runtime each environment's address points at; the spec's by default. It differs while an
-   * app moves to another runtime: an address moves only once the app is released there (D42).
+   * app moves to another runtime: an address moves only once the app is released there (D43).
    */
   serving?: Record<DeployEnv, DeployRuntime>;
 }
@@ -52,7 +52,7 @@ const MAX_LAMBDA_ENVIRONMENTS = 10;
 /**
  * One published project (D37, §4.6): the v1 building blocks only. An app on `ec2` runs in
  * containers on the shared projects host, which aren't CloudFormation resources; the host reads
- * the spec and env URLs this stack writes to SSM. An app on `lambda` (D42) has a Web Function per
+ * the spec and env URLs this stack writes to SSM. An app on `lambda` (D43) has a Web Function per
  * environment here; Poof adds a revision per release and moves traffic to it.
  */
 export class ProjectStack extends Stack {

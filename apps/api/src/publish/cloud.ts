@@ -74,7 +74,7 @@ export interface ProjectsCloud extends LambdaCloud {
     dockerfile: string;
     context: string;
     sourceKey: string;
-    /** lambda: a package in the code bucket instead of an image in ECR (D42). */
+    /** lambda: a package in the code bucket instead of an image in ECR (D43). */
     runtime: DeployRuntime;
   }): Promise<string>;
   job(id: string): Promise<JobStatus>;
@@ -181,7 +181,7 @@ export class AwsProjectsCloud implements ProjectsCloud {
     dockerfile: string;
     context: string;
     sourceKey: string;
-    /** lambda: a package in the code bucket instead of an image in ECR (D42). */
+    /** lambda: a package in the code bucket instead of an image in ECR (D43). */
     runtime: DeployRuntime;
   }): Promise<string> {
     const r = await this.codebuild.send(
@@ -255,7 +255,7 @@ export class AwsProjectsCloud implements ProjectsCloud {
     );
   }
 
-  // ---------- apps on Lambda (D42) ----------
+  // ---------- apps on Lambda (D43) ----------
 
   async createRevision({ project, env, tag, spec }: { project: string; env: DeployEnv; tag: string; spec: DeploySpec }): Promise<string> {
     const code = { Bucket: await this.platform('code-bucket'), Key: lambdaCodeKey(project, tag) };

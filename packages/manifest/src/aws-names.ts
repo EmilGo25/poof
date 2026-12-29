@@ -35,7 +35,7 @@ export const releaseParam = (stage: string, project: string, env: string) =>
 export const hostLogGroupName = (stage: string) => `/poof/${stage}/host`;
 export const projectLogGroupName = (stage: string) => `/poof-projects/${stage}/apps`;
 /**
- * Apps on Lambda (D42): one Web Function per environment, with an execution role and a log group
+ * Apps on Lambda (D43): one Web Function per environment, with an execution role and a log group
  * of its own. Function and role share a name; IAM scopes both by the `poof-proj-<stage>-` prefix.
  */
 export const lambdaFunctionName = (stage: string, project: string, env: string) => `poof-proj-${stage}-${project}-${env}`;

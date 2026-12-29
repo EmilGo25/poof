@@ -83,7 +83,7 @@ export const manifestSchema = z
     deploy: deploySchema.optional(),
     /**
      * Written by Poof into the copy the apply job reads, ignored in a repo's file: which runtime
-     * each environment's address points at while an app moves from one to the other (D42).
+     * each environment's address points at while an app moves from one to the other (D43).
      */
     serving: z.object({ qa: deployRuntimeSchema, prod: deployRuntimeSchema }).optional(),
   })

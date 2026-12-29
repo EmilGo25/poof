@@ -10,6 +10,14 @@ export class ApiError extends Error {
   }
 }
 
+/** A binary response as an object URL; the caller revokes it. */
+export async function objectUrl(path: string): Promise<{ url: string; type: string }> {
+  const res = await fetch(`${API_ORIGIN}${path}`, { credentials: "include" });
+  if (!res.ok) throw new ApiError(res.statusText, res.status);
+  const blob = await res.blob();
+  return { url: URL.createObjectURL(blob), type: blob.type };
+}
+
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${API_ORIGIN}${path}`, {
     ...init,
@@ -202,11 +210,25 @@ export interface Run {
   agentConnection?: { id: string; label: string; agent: string; plan: string | null } | null;
 }
 
+/** The regression test of a fix, run on the old code and on the fix (D40). */
+export interface Proof {
+  ok: boolean;
+  /** Why the test proves nothing; empty when ok. */
+  reason: string;
+  command: string;
+  files: string[];
+  fixedOutput: string;
+  oldOutput: string;
+}
+
 export type RunEvent =
   | { ts: string; type: "status"; step: string; detail?: string }
   | { ts: string; type: "message"; text: string }
   | { ts: string; type: "action"; tool: string; summary: string }
   | { ts: string; type: "verify"; command: string; ok: boolean; output: string; attempt: number }
+  | ({ ts: string; type: "proof"; attempt: number } & Proof)
+  | ({ ts: string; type: "clip" } & Clip)
+  | { ts: string; type: "no_clip"; reason: string }
   | {
       ts: string;
       type: "phase_result";
@@ -253,9 +275,19 @@ export interface Incident {
   costUsd: number;
 }
 
+/** A recording of the error on the old code, or of the same steps with the fix (D42). */
+export interface Clip {
+  version: "old" | "fixed";
+  problems: string[];
+}
+
 export interface FixAttempt
   extends Pick<Run, "id" | "state" | "prNumber" | "prUrl" | "checksState" | "summary" | "error" | "costUsd" | "createdAt"> {
   mergedAt: string | null;
+  proof: Proof | null;
+  clips: Clip[];
+  /** Why there is no clip; null while there's nothing to say. */
+  noClip: string | null;
   release: { runId: string; state: PublishRunState; shippedAt: string | null } | null;
 }
 

@@ -6,7 +6,7 @@ Publish takes a registered repo and turns it into a running service on AWS with 
 - CodeBuild computes a `cdk diff` of the project's own stack;
 - the owner approves it;
 - CodeBuild applies it and builds the image;
-- the app is released to QA: on AWS Lambda for apps with `runtime: lambda` (D42), or on the projects host with a blue/green swap for `ec2`;
+- the app is released to QA: on AWS Lambda for apps with `runtime: lambda` (D43), or on the projects host with a blue/green swap for `ec2`;
 - the owner promotes it to prod.
 Merges to the default branch release automatically. Rollback re-releases an earlier image.
 
@@ -222,7 +222,7 @@ deploy:
   postgres: { version: 17 }    # ec2 only; 16 or 17; Poof sets DATABASE_URL
 ```
 
-- **Runtime (D42).** The proposal agent writes `lambda` for new apps unless the app needs what only the host has: another language than Node.js, Postgres, a migrate command, files it must keep, or work outside a request. The schema rejects `postgres` and `migrate` on `lambda`.
+- **Runtime (D43).** The proposal agent writes `lambda` for new apps unless the app needs what only the host has: another language than Node.js, Postgres, a migrate command, files it must keep, or work outside a request. The schema rejects `postgres` and `migrate` on `lambda`.
 
 - **Reserved env** (`PORT`, `DATABASE_URL`, `POOF_ENV`, `POOF_PROJECT`, `POOF_RELEASE`) is set by Poof and can't be overridden. A name can't be both an env var and a secret.
 - **Paths** must be relative and can't contain `..`.
@@ -327,7 +327,7 @@ flowchart TB
 
 ---
 
-## 10b. Deep dive: apps on Lambda (D42)
+## 10b. Deep dive: apps on Lambda (D43)
 
 Apps with `runtime: lambda` run on AWS Lambda Web Functions: an ordinary Node.js HTTP server that starts on the first request and stops when nobody uses it. An idle app has no running cost; what remains is its stored package (cents) and its secrets, which cost the same on either runtime.
 

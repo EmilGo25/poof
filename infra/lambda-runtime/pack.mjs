@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Turns a built image into a Lambda Web Function package (D42), in the build job:
+ * Turns a built image into a Lambda Web Function package (D43), in the build job:
  *   node pack.mjs <image> <out.zip>     (index.js, the bundled shim, sits next to this file)
  * The zip has index.js, app.json (how the image starts, and its env) and app/ (the image's WORKDIR).
  * Nothing outside WORKDIR is carried over: Lambda has its own Node.js and system libraries.

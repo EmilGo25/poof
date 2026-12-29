@@ -40,6 +40,11 @@ const implementInvocationSchema = z.object({
   branch: z.string().regex(/^poof\/[\w.-]+$/),
   /** From poof.yaml `factory.verify`; when absent the worker detects lint/typecheck/test scripts. */
   verify: z.string().optional(),
+  /**
+   * Fixes of production errors (D40): the change must come with a test that fails on the old
+   * code and passes on the new. Without that proof, or with failing checks, no PR is opened.
+   */
+  requireProof: z.boolean().optional(),
   /** Context the widget/shell attached (page URL, selected element …); free-form for now. */
   context: z.record(z.string(), z.unknown()).optional(),
   author: z.object({ name: z.string(), email: z.string() }),
@@ -56,6 +61,9 @@ export const workerInvocationSchema = z.discriminatedUnion('phase', [implementIn
 export type WorkerInvocation = z.infer<typeof workerInvocationSchema>;
 export type ImplementInvocation = z.infer<typeof implementInvocationSchema>;
 export type CheckInvocation = z.infer<typeof checkInvocationSchema>;
+
+/** Two clips fit in the worker's response stream with room to spare. */
+export const MAX_CLIP_BYTES = 3_000_000;
 
 const base = { ts: z.string() };
 
@@ -75,6 +83,36 @@ export const runEventSchema = z.discriminatedUnion('type', [
     output: z.string(),
     attempt: z.number().int(),
   }),
+  /** The regression test, run on the fix and on the old code (D40). */
+  z.object({
+    ...base,
+    type: z.literal('proof'),
+    ok: z.boolean(),
+    /** Why the test proves nothing; empty when ok. */
+    reason: z.string(),
+    command: z.string(),
+    files: z.array(z.string()),
+    /** Test output with the fix, and on the old code; empty when it wasn't run. */
+    fixedOutput: z.string(),
+    oldOutput: z.string(),
+    attempt: z.number().int(),
+  }),
+  /**
+   * A recording of the error being replayed in a browser, on the old code and on the fix (D42).
+   * The API stores `data` on its own and drops it from the event.
+   */
+  z.object({
+    ...base,
+    type: z.literal('clip'),
+    version: z.enum(['old', 'fixed']),
+    mime: z.enum(['video/webm', 'image/jpeg']),
+    /** Base64; at most MAX_CLIP_BYTES before encoding. */
+    data: z.string(),
+    /** What went wrong on screen, e.g. "POST /api/cart → 500". Empty when nothing did. */
+    problems: z.array(z.string()),
+  }),
+  /** Why there is no clip. Never fails the run. */
+  z.object({ ...base, type: z.literal('no_clip'), reason: z.string() }),
   /** Terminal event of a phase. */
   z.object({
     ...base,

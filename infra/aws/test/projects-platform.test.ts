@@ -76,13 +76,13 @@ describe('builds', () => {
     expect(s).not.toContain('lambda:');
   });
 
-  it('can add Lambda packages, not read or delete them (D42)', () => {
+  it('can add Lambda packages, not read or delete them (D43)', () => {
     const s = roleStatements('BuildRoleDefaultPolicy').filter((x: any) => flat(x.Resource).includes('LambdaCode'));
     expect(s.map((x: any) => x.Action)).toEqual(['s3:PutObject']);
   });
 });
 
-describe('Lambda code bucket (D42)', () => {
+describe('Lambda code bucket (D43)', () => {
   it('is versioned, never expires live code, and is readable by project functions only', () => {
     t.hasResourceProperties('AWS::S3::Bucket', {
       VersioningConfiguration: { Status: 'Enabled' },
@@ -113,7 +113,7 @@ describe('applying project stacks', () => {
     );
   });
 
-  it('lets that role write only app roles, with the boundary, for Lambda only (D42)', () => {
+  it('lets that role write only app roles, with the boundary, for Lambda only (D43)', () => {
     const s = roleStatements('CfnExecRoleDefaultPolicy').filter((x: any) => flat(x.Action ?? '').includes('iam:'));
     for (const x of s) expect(x.Resource).toBe('arn:aws:iam::111111111111:role/poof-proj-dev-*');
     const writes = s.filter((x: any) => /iam:(Create|Put|Attach|Update|Pass)/.test(flat(x.Action)));
@@ -205,7 +205,7 @@ describe("Poof's control policy", () => {
     expect(actions).not.toMatch(/cloudformation:(Create|Update|Delete|ExecuteChangeSet)|iam:(?!PassRole)|cloudfront:|lambda:(Delete|Put|CreateWebFunction"|CreateWebFunctionEndpoint)/);
   });
 
-  it('releases only to project functions, with their own roles, and calls only `next` (D42)', () => {
+  it('releases only to project functions, with their own roles, and calls only `next` (D43)', () => {
     const by = (sid: string) => s.find((x: any) => x.Sid === sid);
     expect(by('ReleaseToLambda').Resource).toEqual(
       ['', '/*'].map((x) => `arn:aws:lambda:eu-north-1:111111111111:web-function/poof-proj-dev-*${x}`),

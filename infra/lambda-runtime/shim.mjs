@@ -1,5 +1,5 @@
 /**
- * The index.js of every published app on Lambda (D42). It gives an app built for a container what
+ * The index.js of every published app on Lambda (D43). It gives an app built for a container what
  * the projects host gives it (infra/projects-host/release.sh), then starts it in this process:
  *  - the image's own env, and PORT/HOSTNAME from where Lambda expects the server
  *  - secrets, read here at startup: a revision's env vars are stored in plain text

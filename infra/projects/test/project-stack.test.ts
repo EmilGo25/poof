@@ -126,7 +126,7 @@ describe('ProjectStack: web + Postgres', () => {
   });
 });
 
-describe('ProjectStack: on Lambda (D42)', () => {
+describe('ProjectStack: on Lambda (D43)', () => {
   const onLambda = { ...webOnly, runtime: 'lambda' };
   const t = synth(onLambda);
   const json = t.toJSON();

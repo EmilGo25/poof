@@ -75,7 +75,7 @@ describe('deploy spec', () => {
     expect(errorsOf({ services: [{ ...web, health: '/a b' }] })).not.toEqual([]);
   });
 
-  it('keeps specs without a runtime on ec2, and unchanged (D42)', () => {
+  it('keeps specs without a runtime on ec2, and unchanged (D43)', () => {
     const old = deploySchema.parse({ services: [web] });
     expect(old).not.toHaveProperty('runtime'); // or every published app would need a new approval
     expect(runtimeOf(old)).toBe('ec2');

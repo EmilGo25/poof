@@ -50,7 +50,7 @@ const service = z.strictObject({
 });
 
 /**
- * Where a published app runs (D42). `lambda`: AWS Lambda Web Functions, Node.js only; scales to
+ * Where a published app runs (D43). `lambda`: AWS Lambda Web Functions, Node.js only; scales to
  * zero, so an unused app costs nothing. `ec2`: a container on the always-on projects host.
  */
 export const RUNTIMES = ['lambda', 'ec2'] as const;
@@ -59,7 +59,7 @@ export type DeployRuntime = z.infer<typeof deployRuntimeSchema>;
 
 export const deploySchema = z
   .strictObject({
-    /** No default here on purpose: specs from before D42 don't have it, and they run on ec2 (runtimeOf). */
+    /** No default here on purpose: specs from before D43 don't have it, and they run on ec2 (runtimeOf). */
     runtime: deployRuntimeSchema.optional(),
     services: z
       .array(service)
@@ -100,7 +100,7 @@ export const deploySchema = z
 export type DeploySpec = z.infer<typeof deploySchema>;
 export type DeployService = DeploySpec['services'][number];
 
-/** The spec's runtime. Specs from before D42 name none and keep running on the projects host. */
+/** The spec's runtime. Specs from before D43 name none and keep running on the projects host. */
 export const runtimeOf = (spec: Pick<DeploySpec, 'runtime'>): DeployRuntime => spec.runtime ?? 'ec2';
 
 /** The two environments every published project gets (D37). */
