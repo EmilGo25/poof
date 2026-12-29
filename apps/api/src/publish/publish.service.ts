@@ -20,15 +20,16 @@ import {
 import { randomBytes } from 'node:crypto';
 import { ConnectionsService } from '../agents/connections.service.js';
 import { CONFIG, type PoofConfig } from '../config/config.js';
-import { Prisma } from '../generated/prisma/client.js';
+import { Prisma, type Project, type Run } from '../generated/prisma/client.js';
 import { GitHubService } from '../github/github.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { RunsService } from '../runs/runs.service.js';
+import { mergeTitle, RunsService } from '../runs/runs.service.js';
 import { WORKER_CLIENT, type WorkerClient } from '../runs/worker.client.js';
 import { PROJECTS_CLOUD, type ProjectsCloud } from './cloud.js';
 import {
   ACTIVE_PUBLISH_STATES,
   currentStage,
+  isGate,
   PUBLISH_KINDS,
   runState,
   STAGES,
@@ -37,6 +38,7 @@ import {
   type StageKey,
 } from './graph.js';
 import { deployedSpec } from './deployed.js';
+import { protectedChange, sharedKeys } from './fix-policy.js';
 import { describeLogCheck, parseLogCheck, type LogCheck } from './log-check.js';
 import { lambdaRelease, type LambdaReleaseState } from './lambda-release.js';
 import { PROPOSAL_PROMPT } from './proposal.js';
@@ -72,6 +74,8 @@ interface StageExt {
   /** The release itself is done; the address is moving to its runtime. */
   released?: boolean;
   switchBuildId?: string;
+  /** Review of a fix: when GitHub was last asked whether the PR or the default branch moved. */
+  checkedAt?: number;
 }
 
 interface RunData {
@@ -84,12 +88,21 @@ interface RunData {
   logCheck?: LogCheck;
   /** Rollback: the runtime the release was built for. Other runs use the spec's. */
   runtime?: DeployRuntime;
+  /** The previewed spec takes away QA's access to the shared keys (D44). */
+  qaOwnSecrets?: boolean;
+  /** Fix (D44): what was built and runs on QA. `sha` is GitHub's test merge of the two commits. */
+  headSha?: string;
+  baseSha?: string;
+  /** Content id of the built commit; the merged commit must have the same one to reach prod. */
+  tree?: string;
 }
 
 const PUBLISHABLE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 /** The detail of a stage ended by an unpublish. */
 const CANCELLED = 'cancelled: the app was unpublished';
 const OUTPUT_LIMIT = 20_000;
+/** While a fix waits for its review, GitHub is asked this often whether something moved. */
+const REVIEW_CHECK_MS = 60_000;
 const tail = (s: string, n = OUTPUT_LIMIT) =>
   s.length > n ? `…\n${s.slice(-n)}` : s;
 const lastLine = (s: string) =>
@@ -119,6 +132,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly busy = new Set<string>();
   private readonly agents = new Map<string, Promise<void>>();
   private timers: NodeJS.Timeout[] = [];
+  private watching = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -167,7 +181,11 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         },
         orderBy: { createdAt: 'desc' },
         take: 10,
-        include: { stages: { orderBy: { position: 'asc' } }, approvals: true },
+        include: {
+          stages: { orderBy: { position: 'asc' } },
+          approvals: true,
+          fixRun: { select: { incidentId: true } },
+        },
       }),
     ]);
     // "Install on this repo" when the Poof GitHub App can't reach it (the Repo access stage waits on this too).
@@ -205,6 +223,8 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         state: r.state,
         prompt: r.prompt,
         prUrl: r.prUrl,
+        /** Fix runs: the error whose page has the review. */
+        incidentId: r.fixRun?.incidentId ?? null,
         error: r.error,
         createdAt: r.createdAt,
         // What the run proposes or ships; never the AWS job ids kept in stage.external.
@@ -334,13 +354,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
 
   /** Ends a run that waits on the owner. Its waiting stage fails as cancelled and can't be retried. */
   private async cancel(runId: string): Promise<void> {
-    // Take the run's lock, or a tick advancing it could write "waiting" back over the cancel.
-    for (let i = 0; this.busy.has(runId) && i < 100; i++)
-      await new Promise((r) => setTimeout(r, 50));
-    if (this.busy.has(runId))
-      throw new ConflictException('The waiting run is busy; try again in a moment');
-    this.busy.add(runId);
-    try {
+    await this.locked(runId, async () => {
       const stages = await this.prisma.runStage.findMany({ where: { runId } });
       const cur = currentStage(stages);
       if (cur && cur.status === 'waiting') {
@@ -353,13 +367,27 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
           data: { status: 'rejected', decidedAt: new Date() },
         });
       }
+      const { fixRunId } = await this.prisma.run.findUniqueOrThrow({ where: { id: runId } });
+      if (fixRunId) await this.runs.backToReview(fixRunId, CANCELLED);
       await this.finish(runId);
+    });
+  }
+
+  /** Runs `fn` with the run's lock, or a tick advancing it could write "waiting" back over the change. */
+  private async locked(runId: string, fn: () => Promise<void>): Promise<void> {
+    for (let i = 0; this.busy.has(runId) && i < 100; i++)
+      await new Promise((r) => setTimeout(r, 50));
+    if (this.busy.has(runId))
+      throw new ConflictException('The run is busy; try again in a moment');
+    this.busy.add(runId);
+    try {
+      await fn();
     } finally {
       this.busy.delete(runId);
     }
   }
 
-  /** Approves whichever gate the run waits at: the publish approval or the promotion. */
+  /** Approves whichever gate the run waits at: the publish approval, the promotion or a fix's review. */
   async approve(runId: string) {
     const gate = await this.waitingGate(runId);
     await this.prisma.approval.updateMany({
@@ -371,6 +399,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   async reject(runId: string) {
+    if (await this.prisma.run.count({ where: { id: runId, kind: 'fix' } })) return this.rejectFix(runId);
     const gate = await this.waitingGate(runId);
     await this.prisma.approval.updateMany({
       where: { runId, gate, status: 'pending' },
@@ -392,13 +421,53 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     return this.runSummary(runId);
   }
 
+  /** Closes a fix's PR and puts QA back, at its review or after a stage before the merge failed. */
+  private async rejectFix(runId: string) {
+    await this.locked(runId, async () => {
+      const run = await this.prisma.run.findUniqueOrThrow({
+        where: { id: runId },
+        include: { project: true, stages: true, fixRun: true },
+      });
+      const cur = currentStage(run.stages);
+      const open = cur?.status === 'failed' || (cur?.key === 'review' && cur.status === 'waiting');
+      if (!open || !run.prNumber || run.fixRun?.state !== 'in_qa')
+        throw new ConflictException('This fix is not waiting for you');
+      await this.github.closePull(run.project.repoPath, run.prNumber);
+      await this.github
+        .deleteBranch(run.project.repoPath, run.fixRun.branch)
+        .catch(() => undefined);
+      await this.prisma.approval.updateMany({
+        where: { runId },
+        data: { status: 'rejected', decidedAt: new Date() },
+      });
+      if (cur.status === 'waiting')
+        await this.prisma.runStage.update({
+          where: { id: cur.id },
+          data: { status: 'failed', detail: 'rejected', endedAt: new Date() },
+        });
+      await this.runs.settleRejected(run.fixRun.id);
+      await this.finish(runId);
+    });
+    await this.restoreQa(runId);
+    return this.runSummary(runId);
+  }
+
   /** Re-runs the failed stage from scratch. */
   async retry(runId: string) {
+    const run = await this.prisma.run.findUniqueOrThrow({
+      where: { id: runId },
+      include: { fixRun: true },
+    });
+    if (run.kind === 'fix') {
+      if (run.fixRun?.state !== 'in_qa' && run.fixRun?.state !== 'merged')
+        throw new ConflictException('This fix is no longer being released');
+      await this.requireIdle(run.projectId);
+    }
     const stages = await this.prisma.runStage.findMany({ where: { runId } });
     const cur = currentStage(stages);
     if (!cur || cur.status !== 'failed')
       throw new ConflictException('Only a failed run can be retried');
-    if (cur.key === 'approval' || cur.key === 'promote')
+    if (isGate(cur.key))
       throw new ConflictException('A rejected run is final; start a new one');
     if (cur.detail === CANCELLED)
       throw new ConflictException('This run was cancelled by an unpublish; publish again instead');
@@ -489,7 +558,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
           result = { status: 'failed', detail: (e as Error).message };
         }
         // A gate that fails without throwing is the owner saying no, not an error.
-        const declined = !thrown && (stage.key === 'approval' || stage.key === 'promote');
+        const declined = !thrown && isGate(stage.key);
         if (result.status === 'failed' && !declined) {
           this.log.error({
             err: thrown ?? new PublishStageError(result.detail),
@@ -621,7 +690,9 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
       case 'approval':
         return this.gate(ctx, 'publish');
       case 'merge':
-        return this.merge(ctx);
+        return run.kind === 'fix' ? this.mergeFix(ctx) : this.merge(ctx);
+      case 'review':
+        return this.review(ctx);
       case 'apply':
         return this.apply(ctx);
       case 'build':
@@ -790,7 +861,13 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
       (await this.prisma.projectSecret.count({
         where: { projectId: run.projectId, qaAvailable: false },
       })) > 0;
-    if (unchanged && !addsQaSecrets) {
+    // On Lambda, QA keeps access to the shared keys until a stack without it is applied (D44).
+    const isolatesQa =
+      runtimeOf(spec.deploy) === 'lambda' &&
+      !run.project.qaSecretsIsolated &&
+      secretNames(spec.deploy).length > 0 &&
+      (await this.qaOwnSecrets(run.projectId, spec.deploy));
+    if (unchanged && !addsQaSecrets && !isolatesQa) {
       return {
         status: 'passed',
         detail: 'deploy spec unchanged',
@@ -801,7 +878,9 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     return {
       status: 'passed',
       detail: unchanged
-        ? 'adds separate QA secrets: review the diff'
+        ? addsQaSecrets
+          ? 'adds separate QA secrets: review the diff'
+          : "takes away QA's access to the keys prod uses: review the diff"
         : 'deploy spec changed: review the diff',
       data: { spec: spec.deploy },
     };
@@ -815,10 +894,12 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         if ('error' in r) return { status: 'failed', detail: r.error };
         spec = r.deploy;
       }
+      const qaOwnSecrets = await this.qaOwnSecrets(run.projectId, spec);
       const specKey = await this.uploadSpec(
         run,
         spec,
         await this.serving(run.projectId, spec),
+        qaOwnSecrets,
       );
       const buildId = await this.cloud.startApply(
         'diff',
@@ -829,7 +910,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         status: 'running',
         detail: 'computing the cdk diff',
         external: { buildId },
-        data: { spec, specKey },
+        data: { spec, specKey, qaOwnSecrets },
       };
     }
     const status = await this.cloud.job(ext.buildId!);
@@ -947,6 +1028,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         qaUrl: out.QaSiteUrl ?? null,
         prodUrl: out.ProdSiteUrl ?? null,
         deploySpec: data.spec as unknown as Prisma.InputJsonValue,
+        qaSecretsIsolated: !!data.qaOwnSecrets,
       },
     });
     for (const name of secretNames(data.spec!)) {
@@ -1070,7 +1152,13 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         const serving = { ...(await this.serving(run.projectId, spec)), [env]: runtime };
         const buildId = await this.cloud.startApply(
           'deploy',
-          await this.uploadSpec(run, spec, serving, `-${env}`),
+          await this.uploadSpec(
+            run,
+            spec,
+            serving,
+            await this.qaOwnSecrets(run.projectId, spec),
+            `-${env}`,
+          ),
           this.poofCommit(),
         );
         return {
@@ -1195,6 +1283,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
         run,
         data.spec,
         await this.serving(run.projectId, data.spec),
+        false,
       );
       const buildId = await this.cloud.startApply(
         'destroy',
@@ -1299,6 +1388,7 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
           prodUrl: null,
           deploySpec: Prisma.DbNull,
           releasedSha: null,
+          qaSecretsIsolated: false,
         },
       }),
     ]);
@@ -1340,16 +1430,38 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
 
   /** A new commit on a published project's default branch starts a release run (D37). */
   async watchMerges(): Promise<void> {
+    if (this.watching) return;
+    this.watching = true;
+    try {
+      await this.watchProjects();
+    } finally {
+      this.watching = false;
+    }
+  }
+
+  private async watchProjects(): Promise<void> {
     const projects = await this.prisma.project.findMany({
       where: { publishState: 'published' },
     });
     for (const p of projects) {
       try {
-        if (await this.activeRun(p.id)) continue;
+        const fix = await this.prisma.run.findFirst({
+          where: { projectId: p.id, kind: 'change', incidentId: { not: null }, state: 'awaiting_code_approval' },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (await this.activeRun(p.id)) {
+          if (fix) await this.runs.setHold(fix, 'another release of this app is in progress');
+          continue;
+        }
         const head = await this.github.branchSha(p.repoPath, p.defaultBranch);
-        if (head === p.releasedSha) continue;
+        if (head === p.releasedSha) {
+          if (fix) await this.takeFixToQa(p, fix, head);
+          continue;
+        }
+        // Approving the fix would ship those changes too, so it isn't one decision.
+        if (fix) await this.runs.setHold(fix, `${p.defaultBranch} has changes that aren't on prod yet`);
         const last = await this.prisma.run.findFirst({
-          where: { projectId: p.id, kind: { in: ['publish', 'release'] } },
+          where: { projectId: p.id, kind: { in: ['publish', 'release', 'fix'] } },
           orderBy: { createdAt: 'desc' },
         });
         if ((last?.data as RunData | null)?.sha === head) continue; // already tried; the owner can retry it
@@ -1363,6 +1475,188 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
       } catch (e) {
         this.log.warn({ err: e, project: p.slug });
       }
+    }
+  }
+
+  // ---------- fixes: QA first, then one review (D44) ----------
+
+  /**
+   * Starts the release of a proven fix from its PR, when it may run on QA before the owner has
+   * seen it. Otherwise it records why not, and the fix keeps the two approvals. Asked again every
+   * minute, so a fix goes ahead once what held it back is gone.
+   */
+  private async takeFixToQa(p: Project, fix: Run, head: string): Promise<void> {
+    const spec = p.deploySpec as unknown as DeploySpec | null;
+    if (!spec || !fix.prNumber) return;
+    const hold = (reason: string) => this.runs.setHold(fix, reason);
+
+    const secrets = await this.prisma.projectSecret.findMany({ where: { projectId: p.id } });
+    const shared = sharedKeys(spec, secrets, p.qaSecretsIsolated);
+    if (shared) return hold(shared);
+    const proof = await this.prisma.runEvent.findFirst({
+      where: { runId: fix.id, type: 'proof' },
+      orderBy: { seq: 'desc' },
+    });
+    if (!(proof?.payload as { ok?: boolean } | undefined)?.ok) return hold('no test proves it');
+
+    const pr = await this.github.getPull(p.repoPath, fix.prNumber);
+    if (pr.merged || pr.state === 'closed') return; // RunsService notices
+    if (pr.head.sha !== fix.commitSha) return hold('its PR has commits that Poof did not test');
+    if (pr.mergeable === false) return hold(`it conflicts with ${p.defaultBranch}`);
+    const risky = protectedChange(await this.github.pullFiles(p.repoPath, fix.prNumber), spec);
+    if (risky) return hold(risky);
+
+    // GitHub keeps a test merge of every open PR: exactly what merging would put on the branch.
+    if (!pr.merge_commit_sha || pr.mergeable === null) return;
+    const merge = await this.github.commit(p.repoPath, pr.merge_commit_sha);
+    if (merge.parents[0] !== head || merge.parents[1] !== pr.head.sha) return; // not up to date yet
+
+    const run = await this.prisma.$transaction(async (tx) => {
+      // The owner may have approved or rejected it meanwhile.
+      const { count } = await tx.run.updateMany({
+        where: { id: fix.id, state: 'awaiting_code_approval' },
+        data: { state: 'in_qa', data: {} },
+      });
+      if (!count) return null;
+      return tx.run.create({
+        data: {
+          projectId: p.id,
+          kind: 'fix',
+          prompt: `Fix: ${mergeTitle(fix)}`,
+          origin: 'publish',
+          branch: fix.branch,
+          state: 'running',
+          fixRunId: fix.id,
+          prNumber: fix.prNumber,
+          prUrl: fix.prUrl,
+          data: {
+            sha: pr.merge_commit_sha,
+            headSha: pr.head.sha,
+            baseSha: head,
+            tree: merge.tree,
+            spec,
+          } as unknown as Prisma.InputJsonValue,
+          stages: { create: stagesFor('fix').map((key, position) => ({ key, position })) },
+        },
+      });
+    });
+    if (!run) return;
+    await this.runs.emit(fix.id, { type: 'status', step: 'qa', detail: 'building the fix and releasing it to QA' });
+    void this.advance(run.id);
+  }
+
+  /** The one approval of a fix: its code and its way to prod. */
+  private async review({ run, data, ext }: Ctx): Promise<StepResult> {
+    const approval =
+      (await this.prisma.approval.findFirst({ where: { runId: run.id, gate: 'fix' } })) ??
+      (await this.prisma.approval.create({ data: { runId: run.id, gate: 'fix' } }));
+    const approved = approval.status === 'approved';
+    if (!approved && Date.now() - (ext.checkedAt ?? 0) < REVIEW_CHECK_MS) return { status: 'waiting' };
+    const repo = run.project.repoPath;
+    let pr: Awaited<ReturnType<GitHubService['getPull']>>;
+    let moved: string | null;
+    try {
+      pr = await this.github.getPull(repo, run.prNumber!);
+      moved = await this.fixMoved(run, data, pr);
+    } catch (e) {
+      // Not a reason to end the review; the next tick asks again.
+      this.log.warn({ err: e, runId: run.id });
+      return { status: 'waiting', detail: `${approved ? 'approved; it goes on when GitHub answers' : "can't check the PR on GitHub"}: ${(e as Error).message}` };
+    }
+    if (pr.merged) {
+      // That approves the code, not prod: the ordinary release run asks for the promotion.
+      await this.runs.settleMerged(run.fixRunId!, pr.merge_commit_sha, 'merged on GitHub');
+      return { status: 'failed', detail: 'merged on GitHub: an ordinary release run takes it from here' };
+    }
+    if (pr.state === 'closed') {
+      await this.runs.settleRejected(run.fixRunId!, 'PR closed on GitHub');
+      void this.restoreQa(run.id);
+      return { status: 'failed', detail: 'PR closed on GitHub' };
+    }
+    if (moved) return this.handBack(run, moved);
+    if (approved) return { status: 'passed', detail: 'approved' };
+    return {
+      status: 'waiting',
+      detail: 'try the fix on QA, then approve it for prod or reject it',
+      external: { checkedAt: Date.now() },
+    };
+  }
+
+  /** Merges the approved PR, and lets prod have the build from QA only if the code is identical. */
+  private async mergeFix({ run, data }: Ctx): Promise<StepResult> {
+    const repo = run.project.repoPath;
+    const pr = await this.github.getPull(repo, run.prNumber!);
+    let sha = pr.merged ? pr.merge_commit_sha : null;
+    if (!sha) {
+      const moved = await this.fixMoved(run, data, pr);
+      if (moved) return this.handBack(run, moved);
+      const fix = await this.prisma.run.findUniqueOrThrow({ where: { id: run.fixRunId! } });
+      sha = await this.github.mergePull(repo, run.prNumber!, mergeTitle(fix), data.headSha);
+    }
+    const fix = await this.prisma.run.findUniqueOrThrow({ where: { id: run.fixRunId! } });
+    if (fix.state !== 'merged') await this.runs.settleMerged(fix.id, sha, sha);
+    await this.github.deleteBranch(repo, run.branch).catch(() => undefined);
+    if ((await this.github.commit(repo, sha)).tree !== data.tree)
+      return {
+        status: 'failed',
+        detail: `${run.project.defaultBranch} changed during the merge, so this isn't the code QA ran: an ordinary release run takes it from here`,
+      };
+    // QA runs this code already; its release now has a commit that stays on the branch.
+    await this.prisma.release.updateMany({ where: { runId: run.id, env: 'qa' }, data: { sha } });
+    await this.prisma.run.update({ where: { id: run.id }, data: { mergedSha: sha } });
+    return { status: 'passed', detail: `merged ${sha.slice(0, 7)}`, data: { sha, mergedSha: sha } };
+  }
+
+  /** Why what runs on QA is no longer what merging would ship, or null. */
+  private async fixMoved(run: RunWithStages, data: RunData, pr: { head: { sha: string } }): Promise<string | null> {
+    if (pr.head.sha !== data.headSha) return 'its PR has commits that Poof did not test';
+    const head = await this.github.branchSha(run.project.repoPath, run.project.defaultBranch);
+    return head === data.baseSha ? null : `${run.project.defaultBranch} changed after the fix was built`;
+  }
+
+  /** Ends the fix run and leaves its PR to the two approvals, until it can go to QA again. */
+  private async handBack(run: RunWithStages, reason: string): Promise<StepResult> {
+    await this.runs.backToReview(run.fixRunId!, reason);
+    void this.restoreQa(run.id);
+    return { status: 'failed', detail: reason };
+  }
+
+  /** Releases what QA ran before a fix that didn't make it. */
+  private async restoreQa(fixRunId: string): Promise<void> {
+    try {
+      // The fix run ends first, or it would still count as the project's active run.
+      await this.locked(fixRunId, () => this.finish(fixRunId));
+      const mine = await this.prisma.release.findFirst({
+        where: { runId: fixRunId, env: 'qa', status: 'live' },
+        include: { project: true },
+      });
+      if (!mine || mine.project.publishState !== 'published' || (await this.activeRun(mine.projectId))) return;
+      const dropped = await this.prisma.run.findMany({
+        where: { projectId: mine.projectId, kind: 'fix', state: { not: 'live' } },
+        select: { id: true },
+      });
+      const before = await this.prisma.release.findFirst({
+        where: {
+          projectId: mine.projectId,
+          env: 'qa',
+          status: 'superseded',
+          runtime: mine.runtime,
+          createdAt: { lt: mine.createdAt },
+          OR: [{ runId: null }, { runId: { notIn: dropped.map((r) => r.id) } }],
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (!before) return;
+      const run = await this.createRun(
+        mine.projectId,
+        'rollback',
+        `Put QA back to ${before.imageTag}`,
+        { tag: before.imageTag, sha: before.sha, runtime: before.runtime as DeployRuntime },
+        'qa',
+      );
+      void this.advance(run.id);
+    } catch (e) {
+      this.log.error({ err: e, runId: fixRunId });
     }
   }
 
@@ -1423,14 +1717,24 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     run: RunWithStages,
     spec: DeploySpec,
     serving: Record<'qa' | 'prod', DeployRuntime>,
+    qaOwnSecrets: boolean,
     suffix = '',
   ): Promise<string> {
     const key = `specs/${run.project.slug}/${run.id}${suffix}.yaml`;
     await this.cloud.putObject(
       key,
-      JSON.stringify({ name: run.project.slug, deploy: spec, serving }),
+      JSON.stringify({ name: run.project.slug, deploy: spec, serving, qaOwnSecrets }),
     );
     return key;
+  }
+
+  /** Whether every secret of the spec has a QA value, so QA needs none of the shared ones. */
+  private async qaOwnSecrets(projectId: string, spec: DeploySpec): Promise<boolean> {
+    const names = secretNames(spec);
+    const set = await this.prisma.projectSecret.count({
+      where: { projectId, name: { in: names }, qaAvailable: true, qaSetAt: { not: null } },
+    });
+    return set === names.length;
   }
 
   private poofCommit(): string {
@@ -1472,11 +1776,12 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
       );
   }
 
-  private async waitingGate(runId: string): Promise<'publish' | 'promote'> {
+  private async waitingGate(runId: string): Promise<'publish' | 'promote' | 'fix'> {
     const stages = await this.prisma.runStage.findMany({ where: { runId } });
     const cur = currentStage(stages);
     if (cur?.status === 'waiting' && cur.key === 'approval') return 'publish';
     if (cur?.status === 'waiting' && cur.key === 'promote') return 'promote';
+    if (cur?.status === 'waiting' && cur.key === 'review') return 'fix';
     throw new ConflictException('This run is not waiting for an approval');
   }
 

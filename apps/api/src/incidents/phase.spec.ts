@@ -18,6 +18,15 @@ describe('phaseOf', () => {
     expect(phaseOf(open, state ? { state } : null, release)).toBe(phase);
   });
 
+  it.each([
+    ['running', false, 'testing'],
+    ['awaiting_review', false, 'review'],
+    ['failed', false, 'stopped'],
+    ['running', true, 'releasing'],
+  ])('in_qa with a %s fix run (approved: %s) → %s', (state, approved, phase) => {
+    expect(phaseOf(open, { state: 'in_qa' }, null, { state, approved })).toBe(phase);
+  });
+
   it("puts the owner's decision first", () => {
     expect(phaseOf({ ...open, status: 'ignored' }, { state: 'implementing' }, null)).toBe('ignored');
   });

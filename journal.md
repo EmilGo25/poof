@@ -464,3 +464,13 @@ Implementation decisions made while building phase 0:
 - Tested without AWS: form-filler's real image, packed (72 MB, 27 MB zipped) and run in AWS's Lambda Node.js 24 image with a read-only code folder, as a non-root user. It listened after about 0.2 s, and login, health and the signed-out checks behaved as in the container.
 - To verify on the first real release: CloudFormation creating a function right after its role, the exact permissions the new resource types need, and the start time on Lambda.
 - Not yet: the S3 bucket block, Lambda logs on the errors dashboard, clearing an app's old containers from the host after it moved, and pruning old packages.
+
+### Self-healing, part 3: QA before one review (D44) (2026-12-29)
+- Built: a proven fix is released to QA from its PR, without merging. One approval then merges it and releases the same build to prod. Rejecting closes the PR and puts the previous version back on QA.
+- It's a new kind of Publish run (`fix`), so it survives API restarts like every release. No Temporal.
+- Two approvals stay when unreviewed code could reach something that matters: a key shared with prod, a protected file, an unproven commit. They also stay while the default branch has changes that aren't on prod, because one approval would ship those too. The incident page gives the reason, and the fix goes ahead by itself once that is gone.
+- Changed from the design: when the default branch moves during the review, the approval no longer triggers a rebuild on the spot. The other change is released first, then the fix is built and tested again on top of it.
+- Found while building: separate QA values (D41) weren't enough on Lambda. An app there runs with its role's credentials, and QA's role could read the shared keys. Now QA's role loses that access once QA has a value for every key, with the usual diff and approval at the next release.
+- Prod gets only what ran on QA: the content of the merged commit is compared with the build, and prod isn't touched if they differ.
+- A fix cut off by an API restart starts again by itself, at most once in a row. Before, every deploy of Poof failed the fixes in progress.
+- Tested with fake GitHub and AWS. Not tried yet: a real fix going through QA, and removing QA's access on a real Lambda app.

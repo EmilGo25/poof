@@ -15,6 +15,7 @@ import { SESSION_COOKIE, SessionService } from '../src/auth/session.service.js';
 import { GitHubService } from '../src/github/github.service.js';
 import { applyHttpSecurity } from '../src/http-security.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
+import type { PullFile } from '../src/github/github.service.js';
 import { PROJECT_LOGS } from '../src/incidents/log-source.js';
 import { PROJECTS_CLOUD, type ProjectsCloud } from '../src/publish/cloud.js';
 import { PublishService } from '../src/publish/publish.service.js';
@@ -72,6 +73,23 @@ const fakeWorker = {
 let moverYaml = POOF_YAML;
 let installed = false;
 let head = SHA1;
+
+/** What GitHub says about the fix PR of owner/patch (D44). */
+const HEAD = 'a'.repeat(40);
+const TEST_MERGE = 'b'.repeat(40);
+const SQUASHED = 'd'.repeat(40);
+const cleanPr = () => ({
+  state: 'open',
+  merged: false,
+  merge_commit_sha: TEST_MERGE as string | null,
+  mergeable: true as boolean | null,
+  head: { sha: HEAD, ref: 'x' },
+  files: [{ filename: 'src/total.js', status: 'modified', deletions: 1 }, { filename: 'test/total.test.js', status: 'modified', deletions: 0 }] as PullFile[],
+  main: SHA1,
+  mergedTree: 'tree-1',
+});
+let patch = cleanPr();
+let buildBroken = false;
 const fakeGitHub = {
   isInstalled: vi.fn(async () => installed),
   listInstallations: vi.fn(async () => []),
@@ -84,18 +102,26 @@ const fakeGitHub = {
     name: 'poof-owner[bot]',
     email: 'bot@example.invalid',
   })),
-  getPull: vi.fn(async () => ({
+  getPull: vi.fn(async (repo: string) => (repo === 'owner/patch' ? patch : {
     state: 'open',
     merged: false,
     merge_commit_sha: null,
     mergeable: true,
     head: { sha: 'abc', ref: 'x' },
   })),
-  mergePull: vi.fn(async () => SHA1),
+  commit: vi.fn(async (_repo: string, sha: string) =>
+    sha === TEST_MERGE ? { tree: 'tree-1', parents: [patch.main, patch.head.sha] } : { tree: patch.mergedTree, parents: [patch.main] },
+  ),
+  pullFiles: vi.fn(async () => patch.files),
+  mergePull: vi.fn(async (repo: string, ..._rest: unknown[]) => {
+    if (repo !== 'owner/patch') return SHA1;
+    patch = { ...patch, state: 'closed', merged: true, merge_commit_sha: SQUASHED, main: SQUASHED };
+    return SQUASHED;
+  }),
   deleteBranch: vi.fn(async () => undefined),
   closePull: vi.fn(async () => undefined),
   readFileAt: vi.fn(async (repo: string) => (repo === 'owner/mover' ? moverYaml : POOF_YAML)),
-  branchSha: vi.fn(async () => head),
+  branchSha: vi.fn(async (repo: string) => (repo === 'owner/patch' ? patch.main : head)),
   zipball: vi.fn(async () => new Uint8Array([80, 75])),
 };
 
@@ -125,7 +151,7 @@ const fakeCloud: ProjectsCloud & { putSecret: ReturnType<typeof vi.fn> } = {
     jobs.set(id, { kind: 'build', polls: 0, args: o });
     return id;
   },
-  job: async (id) => (++jobs.get(id)!.polls >= 2 ? 'succeeded' : 'running'),
+  job: async (id) => (buildBroken && jobs.get(id)!.kind === 'build' ? 'failed' : ++jobs.get(id)!.polls >= 2 ? 'succeeded' : 'running'),
   jobLog: async (id) =>
     jobs.get(id)!.kind === 'apply:diff'
       ? 'noise\nStack PoofProject-dev-shop\n[+] AWS::ECR::Repository Repo\nNumber of stacks with differences: 1\n'
@@ -712,6 +738,180 @@ describe('Publish (e2e)', () => {
     expect(endpoints.get('qa/live')).toBe(before);
     expect(applies()).toHaveLength(3);
     await prisma.project.delete({ where: { id: project.id } });
+  });
+
+  describe('fixes: QA first, then one review (D44)', () => {
+    let projectId: string;
+    let fixId: string;
+    let incidentId: string;
+    const spec = { services: [{ name: 'web', port: 3000, health: '/api/health', secrets: ['API_KEY'], env: {}, memory: 512, dockerfile: 'Dockerfile', context: '.', public: true }] };
+    const auth = (method: 'get' | 'post', path: string) => http()[method](path).set('Cookie', cookie);
+    const incident = async () => (await auth('get', `/incidents/${incidentId}`).expect(200)).body;
+    const ov = async () => (await auth('get', '/projects/patch/publish').expect(200)).body;
+    const watch = () => app.get(PublishService).watchMerges();
+    const phase = async (p: string) => {
+      const i = await waitFor(incident, (x) => x.phase === p);
+      expect(i.phase).toBe(p);
+      return i;
+    };
+    const released = () => releases.filter((r) => r.project === 'patch').map((r) => [r.env, r.tag]);
+    const held = async () => (await incident()).attempts[0].hold;
+
+    beforeEach(async () => {
+      patch = cleanPr();
+      buildBroken = false;
+      releases.length = 0;
+      fakeGitHub.mergePull.mockClear();
+      fakeGitHub.closePull.mockClear();
+      projectId = (
+        await prisma.project.create({
+          data: {
+            slug: 'patch', name: 'patch', repoPath: 'owner/patch', publishState: 'published', releasedSha: SHA1, qaUrl: siteUrl, prodUrl: siteUrl, deploySpec: spec,
+            secrets: { create: { name: 'API_KEY', setAt: new Date(), qaAvailable: true, qaSetAt: new Date() } },
+            releases: { create: ['qa', 'prod'].map((env) => ({ env, imageTag: 'before', sha: SHA1, status: 'live' })) },
+          },
+        })
+      ).id;
+      const at = new Date();
+      incidentId = (
+        await prisma.incident.create({
+          data: { projectId, env: 'prod', source: 'log', errorType: 'TypeError', fingerprint: 'f', message: 'no total', excerpt: 'x', count: 1, firstSeen: at, lastSeen: at },
+        })
+      ).id;
+      fixId = (
+        await prisma.run.create({
+          data: {
+            projectId, incidentId, origin: 'incident', prompt: 'Fix it', summary: '# Guard the empty cart', branch: 'poof/fix', state: 'awaiting_code_approval', prNumber: 9, prUrl: 'https://github.com/owner/patch/pull/9', commitSha: HEAD,
+            approvals: { create: { gate: 'code' } },
+            events: { create: { seq: 1, type: 'proof', ts: at, payload: { type: 'proof', ok: true, ts: at } } },
+          },
+        })
+      ).id;
+    });
+    afterEach(async () => {
+      await waitFor(() => prisma.run.count({ where: { projectId, state: 'running' } }), (n) => n === 0);
+      await prisma.project.delete({ where: { id: projectId } });
+    });
+
+    it('releases the PR to QA unmerged, and one approval merges it and ships the same build', async () => {
+      await watch();
+      const i = await phase('review');
+      expect(i.attempts[0]).toMatchObject({ state: 'in_qa', hold: null, pipeline: { state: 'awaiting_review', current: 'review' } });
+      expect(fakeGitHub.zipball).toHaveBeenLastCalledWith('owner/patch', TEST_MERGE);
+      expect(fakeGitHub.mergePull).not.toHaveBeenCalled();
+      expect(released().map(([env]) => env)).toEqual(['qa']);
+      // The PR has one owner: the ordinary code gate is closed meanwhile.
+      await auth('post', `/runs/${fixId}/approve`).expect(409);
+      await auth('post', `/runs/${fixId}/reject`).expect(409);
+
+      await auth('post', `/publish-runs/${i.attempts[0].pipeline.runId}/approve`).expect(200);
+      await waitFor(ov, (o) => o.runs[0].state === 'live');
+      const done = await phase('shipped');
+      expect(fakeGitHub.mergePull).toHaveBeenCalledWith('owner/patch', 9, 'Guard the empty cart', HEAD);
+      const [[, qaTag], prod] = released();
+      expect(prod).toEqual(['prod', qaTag]);
+      expect(done.attempts[0]).toMatchObject({ state: 'merged', pipeline: { state: 'live', current: null } });
+      const o = await ov();
+      expect(o.project.releasedSha).toBe(SQUASHED);
+      expect(o.releases.filter((r: { status: string }) => r.status === 'live').map((r: { sha: string }) => r.sha)).toEqual([SQUASHED, SQUASHED]);
+      expect((await prisma.approval.findFirstOrThrow({ where: { runId: fixId } })).status).toBe('approved');
+      // The merge is on prod already: no release run for it.
+      await watch();
+      expect((await ov()).runs).toHaveLength(1);
+    });
+
+    it('puts the previous version back on QA when the fix is rejected', async () => {
+      await watch();
+      const { runId } = (await phase('review')).attempts[0].pipeline;
+      await auth('post', `/publish-runs/${runId}/reject`).expect(200);
+      await waitFor(async () => released().length, (n) => n === 2);
+      expect(released()[1]).toEqual(['qa', 'before']);
+      expect(fakeGitHub.closePull).toHaveBeenCalledWith('owner/patch', 9);
+      expect(fakeGitHub.mergePull).not.toHaveBeenCalled();
+      await phase('fix_failed');
+      expect((await incident()).attempts[0].state).toBe('rejected');
+      await auth('post', `/publish-runs/${runId}/retry`).expect(409);
+      await waitFor(ov, (o) => o.runs[0].state === 'live');
+    });
+
+    it('takes the approval back when the default branch moved after QA', async () => {
+      await watch();
+      const { runId } = (await phase('review')).attempts[0].pipeline;
+      patch.main = SHA2;
+      await auth('post', `/publish-runs/${runId}/approve`).expect(200);
+      const i = await waitFor(incident, (x) => x.attempts[0].state !== 'in_qa');
+      expect(fakeGitHub.mergePull).not.toHaveBeenCalled();
+      expect(i.attempts[0]).toMatchObject({ state: 'awaiting_code_approval', hold: 'main changed after the fix was built' });
+      await waitFor(async () => released().length, (n) => n === 2);
+      expect(released().every(([env]) => env === 'qa')).toBe(true);
+      await waitFor(ov, (o) => o.runs[0].kind === 'rollback' && o.runs[0].state === 'live');
+      await watch();
+      expect((await ov()).runs[0]).toMatchObject({ kind: 'release', sha: SHA2 });
+      expect(await held()).toMatch(/main has changes that aren't on prod/);
+    });
+
+    it('keeps the build off prod when the merged code differs from what QA ran', async () => {
+      patch.mergedTree = 'tree-2';
+      await watch();
+      const { runId } = (await phase('review')).attempts[0].pipeline;
+      await auth('post', `/publish-runs/${runId}/approve`).expect(200);
+      const o = await waitFor(ov, (x) => x.runs[0].state === 'failed');
+      expect(o.runs[0].error).toMatch(/isn't the code QA ran/);
+      expect(released().map(([env]) => env)).toEqual(['qa']);
+      await watch();
+      expect((await ov()).runs[0]).toMatchObject({ kind: 'release', sha: SQUASHED });
+    });
+
+    it('leaves the promotion to an ordinary release when the PR is merged on GitHub', async () => {
+      await watch();
+      const { runId } = (await phase('review')).attempts[0].pipeline;
+      patch = { ...patch, state: 'closed', merged: true, merge_commit_sha: SQUASHED, main: SQUASHED };
+      await prisma.runStage.updateMany({ where: { runId, key: 'review' }, data: { external: {} } }); // a minute later
+      await waitFor(ov, (x) => x.runs[0].state !== 'awaiting_review');
+      expect((await incident()).attempts[0].state).toBe('merged');
+      await watch();
+      await phase('promote');
+      expect(released().every(([env]) => env === 'qa')).toBe(true);
+    });
+
+    it('stops when a step fails, and can be retried', async () => {
+      buildBroken = true;
+      await watch();
+      const i = await phase('stopped');
+      buildBroken = false;
+      await auth('post', `/publish-runs/${i.attempts[0].pipeline.runId}/retry`).expect(200);
+      await phase('review');
+    });
+
+    it.each<[string, () => unknown, RegExp]>([
+      ['QA shares a key with prod', () => prisma.projectSecret.updateMany({ where: { projectId }, data: { qaSetAt: null } }), /no value of its own for API_KEY/],
+      ['QA on Lambda can still read the shared keys', () => prisma.project.update({ where: { id: projectId }, data: { deploySpec: { ...spec, runtime: 'lambda' } } }), /still read the keys/],
+      ['it changes a protected file', () => patch.files.push({ filename: '.github/workflows/ci.yml', status: 'modified', deletions: 0 }), /the CI setup/],
+      ['the PR got other commits', () => (patch.head = { sha: SHA2, ref: 'x' }), /did not test/],
+      ['nothing proves it', () => prisma.runEvent.deleteMany({ where: { runId: fixId } }), /no test proves it/],
+      ['it conflicts', () => (patch.mergeable = false), /conflicts with main/],
+      ['main is ahead of prod', () => (patch.main = SHA2), /aren't on prod yet/],
+    ])('keeps two approvals when %s', async (_why, change, reason) => {
+      await change();
+      await watch();
+      expect(await held()).toMatch(reason);
+      expect(await incident()).toMatchObject({ phase: 'review', attempts: [{ state: 'awaiting_code_approval', pipeline: null }] });
+      expect(released().filter(([, tag]) => tag.startsWith('b'))).toEqual([]);
+    });
+
+    it("applies a Lambda app's stack once more when QA has all its own keys", async () => {
+      await prisma.project.update({ where: { id: projectId }, data: { deploySpec: { ...spec, runtime: 'lambda' } } });
+      await prisma.release.updateMany({ where: { projectId }, data: { runtime: 'lambda' } });
+      fakeGitHub.readFileAt.mockResolvedValueOnce(`deploy: ${JSON.stringify({ ...spec, runtime: 'lambda' })}`);
+      patch.main = SHA2;
+      await watch();
+      let o = await waitFor(ov, (x) => x.runs[0]?.state === 'awaiting_approval');
+      expect(o.runs[0].stages[0].detail).toMatch(/takes away QA's access/);
+      await auth('post', `/publish-runs/${o.runs[0].id}/approve`).expect(200);
+      o = await waitFor(ov, (x) => x.runs[0].state === 'awaiting_promotion');
+      expect(JSON.parse(uploads.get(`specs/patch/${o.runs[0].id}.yaml`)!)).toMatchObject({ qaOwnSecrets: true });
+      expect((await prisma.project.findUniqueOrThrow({ where: { id: projectId } })).qaSecretsIsolated).toBe(true);
+    });
   });
 
   it('refuses to unpublish an app with nothing in AWS', async () => {

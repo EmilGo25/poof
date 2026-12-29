@@ -36,16 +36,17 @@ import {
   type Release,
 } from "@/lib/api";
 
-const ACTIVE: PublishRunState[] = ["running", "awaiting_approval", "awaiting_promotion", "waiting"];
+const ACTIVE: PublishRunState[] = ["running", "awaiting_approval", "awaiting_promotion", "awaiting_review", "waiting"];
 const isActive = (r: PublishRun) => ACTIVE.includes(r.state);
 
-const RUN_KIND = { publish: "Publish", release: "Release", rollback: "Rollback", unpublish: "Unpublish" } as const;
+const RUN_KIND = { publish: "Publish", release: "Release", rollback: "Rollback", unpublish: "Unpublish", fix: "Fix" } as const;
 
 const RUN_STATE: Record<PublishRunState, { label: string; className: string }> = {
   running: { label: "Running", className: "bg-sky-500/15 text-sky-700 dark:text-sky-300" },
   waiting: { label: "Waiting for you", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" },
   awaiting_approval: { label: "Awaiting approval", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" },
   awaiting_promotion: { label: "Ready to promote", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" },
+  awaiting_review: { label: "Awaiting review", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" },
   live: { label: "Live", className: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" },
   failed: { label: "Failed", className: "bg-destructive/10 text-destructive" },
   rejected: { label: "Rejected", className: "bg-muted text-muted-foreground" },
@@ -54,7 +55,8 @@ const RUN_STATE: Record<PublishRunState, { label: string; className: string }> =
 function RunBadge({ state, kind }: { state: PublishRunState; kind?: PublishRun["kind"] }) {
   const s = RUN_STATE[state];
   // A finished unpublish isn't "live": the app is gone.
-  const label = kind === "unpublish" && state === "live" ? "Removed" : s.label;
+  // A fix also ends at its review when main moved or its PR was merged on GitHub.
+  const label = kind === "unpublish" && state === "live" ? "Removed" : kind === "fix" && state === "rejected" ? "Not released" : s.label;
   const className = kind === "unpublish" && state === "live" ? "bg-muted text-muted-foreground" : s.className;
   return <Badge className={`border-transparent ${className}`}>{label}</Badge>;
 }
@@ -650,6 +652,14 @@ function Publish({ slug }: { slug: string }) {
           </CardHeader>
           <CardContent className="space-y-3">
             <Pipeline run={current} now={now} />
+            {current.incidentId && (
+              <Link
+                href={`/fixes/${current.incidentId}`}
+                className={buttonVariants({ size: "sm", variant: current.state === "awaiting_review" ? "default" : "outline" })}
+              >
+                {current.state === "awaiting_review" ? "Review the fix" : "The error it fixes"}
+              </Link>
+            )}
             {current.state === "failed" && (
               <Button variant="outline" size="sm" disabled={busy || !overview.enabled} onClick={() => act(() => api(`/publish-runs/${current.id}/retry`, { method: "POST" }))}>
                 <RotateCcw /> Retry the failed stage

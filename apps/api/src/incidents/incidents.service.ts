@@ -1,12 +1,13 @@
 import { ConflictException, Inject, Injectable, Logger, NotFoundException, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
 import type { RunEvent } from '@poof/events';
 import { CONFIG, type PoofConfig } from '../config/config.js';
-import type { Incident, Run } from '../generated/prisma/client.js';
+import type { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { RunsService } from '../runs/runs.service.js';
+import { currentStage, STAGES, type StageKey } from '../publish/graph.js';
+import { INTERRUPTED, RunsService } from '../runs/runs.service.js';
 import { findErrors, type LoggedError, type LogLine } from './log-errors.js';
 import { PROJECT_LOGS, type ProjectLogEvent, type ProjectLogs } from './log-source.js';
-import { FIXABLE, PHASE_ORDER, phaseOf, type FixRelease } from './phase.js';
+import { FIXABLE, PHASE_ORDER, phaseOf, type FixPipeline, type FixRelease } from './phase.js';
 import { fixPrompt } from './prompt.js';
 
 const CURSOR = 'projects';
@@ -18,22 +19,32 @@ const MAX_READ_MS = 24 * 60 * MINUTE;
 /** A noisy app, or a visitor making up errors, can't fill the database. */
 const MAX_OPEN_PER_PROJECT = 200;
 /** Runs that keep the project's one fix slot. */
-const ACTIVE_FIX = ['queued', 'implementing', 'awaiting_code_approval', 'merging'];
+const ACTIVE_FIX = ['queued', 'implementing', 'awaiting_code_approval', 'in_qa', 'merging'];
+/** A fix cut off by an API restart starts again by itself, if that was recent and not twice in a row. */
+const RESTART_WITHIN_MS = 60 * MINUTE;
 
 const include = {
-  project: { select: { id: true, slug: true, name: true, icon: true, repoPath: true } },
-  runs: { orderBy: { createdAt: 'desc' as const } },
+  project: { select: { id: true, slug: true, name: true, icon: true, repoPath: true, qaUrl: true } },
+  runs: {
+    orderBy: { createdAt: 'desc' as const },
+    include: {
+      // The run that has the fix, or had it last (D44).
+      fixReleases: {
+        orderBy: { createdAt: 'desc' as const },
+        take: 1,
+        include: { stages: { orderBy: { position: 'asc' as const } }, approvals: true },
+      },
+    },
+  },
 };
-type IncidentWithRuns = Incident & {
-  project: { id: string; slug: string; name: string; icon: string | null; repoPath: string };
-  runs: Run[];
-};
+type IncidentWithRuns = Prisma.IncidentGetPayload<{ include: typeof include }>;
+type Attempt = IncidentWithRuns['runs'][number];
 type Found = LoggedError & { source: 'log' | 'health' };
 
 /**
  * Self-healing, first part (D40 §4.7): finds production errors of published projects in their
  * logs, groups them into incidents, and starts a fix run when the owner asks for one. The fix is
- * an ordinary change run, so it keeps the code gate and the promote gate.
+ * a change run; src/publish takes its PR to QA for one review, or it keeps the two gates (D44).
  */
 @Injectable()
 export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy {
@@ -66,6 +77,7 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
     if (this.scanning) return;
     this.scanning = true;
     try {
+      await this.restartInterrupted().catch((e) => this.log.warn({ message: 'restarting an interrupted fix failed', err: e }));
       await this.scan();
       this.lastError = null;
     } catch (e) {
@@ -173,6 +185,9 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
         mergedAt: r.mergedAt,
         proof: proofs.get(r.id) ?? null,
         clips: clips.filter((c) => c.runId === r.id).flatMap(({ e }) => (e.type === 'clip' ? [{ version: e.version, problems: e.problems }] : [])),
+        /** Why this fix needs two approvals, while it does. */
+        hold: r.state === 'awaiting_code_approval' ? ((r.data as { hold?: string } | null)?.hold ?? null) : null,
+        pipeline: pipelineView(r),
         noClip: clips.flatMap(({ runId, e }) => (runId === r.id && e.type === 'no_clip' ? [e.reason] : [])).at(-1) ?? null,
         release: releases.get(r.id) ?? null,
       })),
@@ -220,6 +235,28 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
     return this.get(id);
   }
 
+  /**
+   * Starts fixes again that an API restart (such as a deploy of Poof) cut off. It's a new attempt on
+   * a new branch, because the old worker may still be running. That one's branch is deleted
+   * once the new attempt is done, which also closes a PR it may have opened.
+   */
+  async restartInterrupted(now = Date.now()): Promise<void> {
+    const cut = await this.prisma.run.findMany({
+      where: { incidentId: { not: null }, state: 'failed', error: INTERRUPTED, updatedAt: { gt: new Date(now - RESTART_WITHIN_MS) } },
+      select: { id: true, incidentId: true },
+    });
+    for (const { id, incidentId } of cut) {
+      const incident = await this.find(incidentId!);
+      const [latest, previous] = incident.runs;
+      if (incident.status === 'open' && latest.id === id && previous?.error !== INTERRUPTED) {
+        await this.fix(incident.id);
+      } else if (latest.id !== id && !['queued', 'implementing'].includes(latest.state)) {
+        const run = incident.runs.find((r) => r.id === id)!;
+        await this.runs.dropBranch(incident.project.repoPath, run.branch);
+      }
+    }
+  }
+
   async setStatus(id: string, status: 'open' | 'resolved' | 'ignored') {
     const incident = await this.find(id);
     if (status !== 'open' && incident.runs.some((r) => ACTIVE_FIX.includes(r.state))) {
@@ -251,7 +288,7 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
       lastSeen: i.lastSeen,
       liveSha: i.liveSha,
       resolvedAt: i.resolvedAt,
-      phase: phaseOf(i, latest, latest ? (releases.get(latest.id) ?? null) : null),
+      phase: phaseOf(i, latest, latest ? (releases.get(latest.id) ?? null) : null, latest ? pipelineOf(latest) : null),
       attemptCount: i.runs.length,
       costUsd: i.runs.reduce((sum, r) => sum + (r.costUsd ?? 0), 0),
     };
@@ -277,7 +314,7 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
     const projectId = { in: [...new Set(fixes.map((r) => r.projectId))] };
     const [runs, prod] = await Promise.all([
       this.prisma.run.findMany({
-        where: { projectId, kind: { in: ['release', 'publish'] } },
+        where: { projectId, kind: { in: ['release', 'publish', 'fix'] } },
         orderBy: { createdAt: 'asc' },
         select: { id: true, projectId: true, state: true, createdAt: true, data: true },
       }),
@@ -299,6 +336,29 @@ export class IncidentsService implements OnApplicationBootstrap, OnModuleDestroy
     }
     return out;
   }
+}
+
+const pipelineOf = (r: Attempt): FixPipeline | null => {
+  const run = r.fixReleases[0];
+  return run ? { state: run.state, approved: run.approvals.some((a) => a.status === 'approved') } : null;
+};
+
+/** The fix's way through QA to prod, for its attempt on the incident page. */
+function pipelineView(r: Attempt) {
+  const run = r.fixReleases[0];
+  if (!run) return null;
+  return {
+    runId: run.id,
+    state: run.state,
+    current: currentStage(run.stages)?.key ?? null,
+    stages: run.stages.map((s) => ({
+      key: s.key,
+      label: STAGES[s.key as StageKey]?.label ?? s.key,
+      status: s.status,
+      detail: s.detail,
+      output: s.status === 'failed' ? s.output : null,
+    })),
+  };
 }
 
 const linesOf = (events: ProjectLogEvent[], stream: string): LogLine[] => events.filter((e) => e.stream === stream);

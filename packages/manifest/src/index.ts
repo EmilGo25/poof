@@ -86,6 +86,8 @@ export const manifestSchema = z
      * each environment's address points at while an app moves from one to the other (D43).
      */
     serving: z.object({ qa: deployRuntimeSchema, prod: deployRuntimeSchema }).optional(),
+    /** Also written by Poof: every secret has a QA value, so QA needs no access to the shared ones (D44). */
+    qaOwnSecrets: z.boolean().optional(),
   })
   .refine((m) => !m.envs || m.envs.prod.port !== m.envs.qa.port, {
     message: 'prod and qa ports must differ',

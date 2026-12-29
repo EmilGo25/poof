@@ -171,7 +171,7 @@ The one exception is **Proposal**. The agent call runs inside the API process (`
 
 ### 4.3 Gates are just stages
 
-A gate returns `waiting`. The owner's action is a row in `approvals` (`gate: publish | promote`) or a `setAt` on a `project_secrets` row. The command endpoints (`approve`, `reject`, `setSecret`) update that row and call `advance()` straight away, so nothing waits for the next tick.
+A gate returns `waiting`. The owner's action is a row in `approvals` (`gate: publish | promote | fix`) or a `setAt` on a `project_secrets` row. The command endpoints (`approve`, `reject`, `setSecret`) update that row and call `advance()` straight away, so nothing waits for the next tick.
 
 This is the same human-in-the-loop pattern as LangGraph's `interrupt()`: state is checkpointed in Postgres, and an approval resumes from the same stage. The upgrade path, once there's more than one API instance, is a Lambda Durable Function waiting on a callback.
 
@@ -390,6 +390,7 @@ sequenceDiagram
 - Values must be a single line (1–8192 characters) because they end up in an env file.
 - The Secrets gate is what stops a placeholder from reaching a running app.
 - **QA can have its own values (D41).** Each name has a second secret, `<project>/qa/<NAME>`, which starts with the fixed text `poof:not-set`. On a QA release the host uses it once it's set, and the shared value until then. Any other error reading it stops the release, so QA never gets the shared value by accident. Prod never reads the QA secret.
+- **On Lambda, QA loses access to the shared values (D44)** once every name has a QA value, because the app's code runs with its role's credentials. The next release run goes through preview, approval and apply once for it.
 - **Apps published before D41** have no QA secrets in their stack yet. Their next release run goes through preview, approval and apply once, even if the spec is unchanged.
 
 ---
@@ -455,7 +456,7 @@ erDiagram
     string releasedSha "commit live on prod"
   }
   runs {
-    string kind "change|publish|release|rollback"
+    string kind "change|publish|release|rollback|unpublish|fix"
     string state "derived from stages"
     json data "sha, specRef, spec, specKey, tag"
     string prUrl

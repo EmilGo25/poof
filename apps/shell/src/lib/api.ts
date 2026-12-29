@@ -83,6 +83,7 @@ export type PublishRunState =
   | "running"
   | "awaiting_approval"
   | "awaiting_promotion"
+  | "awaiting_review"
   | "waiting"
   | "live"
   | "failed"
@@ -111,10 +112,12 @@ export interface LogCheck {
 
 export interface PublishRun {
   id: string;
-  kind: "publish" | "release" | "rollback" | "unpublish";
+  kind: "publish" | "release" | "rollback" | "unpublish" | "fix";
   state: PublishRunState;
   prompt: string;
   prUrl: string | null;
+  /** Fix runs: the error whose page has the review. */
+  incidentId: string | null;
   error: string | null;
   createdAt: string;
   spec: Record<string, unknown> | null;
@@ -180,6 +183,7 @@ export type RunState =
   | "queued"
   | "implementing"
   | "awaiting_code_approval"
+  | "in_qa"
   | "merging"
   | "merged"
   | "no_changes"
@@ -248,11 +252,13 @@ export type RunEvent =
 export type IncidentPhase =
   | "review"
   | "promote"
+  | "stopped"
   | "new"
   | "returned"
   | "fix_failed"
   | "release_failed"
   | "fixing"
+  | "testing"
   | "releasing"
   | "shipped"
   | "resolved"
@@ -260,7 +266,7 @@ export type IncidentPhase =
 
 export interface Incident {
   id: string;
-  project: { id: string; slug: string; name: string; icon: string | null; repoPath: string };
+  project: { id: string; slug: string; name: string; icon: string | null; repoPath: string; qaUrl: string | null };
   env: "prod" | "qa";
   source: "log" | "health";
   errorType: string;
@@ -289,6 +295,18 @@ export interface FixAttempt
   /** Why there is no clip; null while there's nothing to say. */
   noClip: string | null;
   release: { runId: string; state: PublishRunState; shippedAt: string | null } | null;
+  /** Why this fix needs two approvals (merge, then promote) instead of one. */
+  hold: string | null;
+  /** Its way through QA to prod with one review (D44); null when it takes two approvals. */
+  pipeline: FixPipeline | null;
+}
+
+export interface FixPipeline {
+  runId: string;
+  state: PublishRunState;
+  /** The stage it is at; null once all are done. */
+  current: string | null;
+  stages: Array<{ key: string; label: string; status: StageStatus; detail: string | null; output: string | null }>;
 }
 
 export interface IncidentDetail extends Incident {

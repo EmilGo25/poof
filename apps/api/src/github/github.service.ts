@@ -31,6 +31,14 @@ export interface Installation {
   accountType: 'User' | 'Organization';
 }
 
+export interface PullFile {
+  filename: string;
+  previous_filename?: string;
+  /** added | modified | removed | renamed | … */
+  status: string;
+  deletions: number;
+}
+
 interface GitHubRepo {
   full_name: string;
   name: string;
@@ -279,13 +287,14 @@ export class GitHubService {
     return combineChecks(runs.check_runs, status.total_count > 0 ? status.state : null);
   }
 
-  async mergePull(fullName: string, number: number, title: string): Promise<string> {
+  /** Squash-merges. With `headSha`, GitHub refuses if the branch has moved since. */
+  async mergePull(fullName: string, number: number, title: string, headSha?: string): Promise<string> {
     const token = await this.installationToken(await this.repoInstallationId(fullName));
     const res = await this.request<{ sha: string; merged: boolean }>(`/repos/${fullName}/pulls/${number}/merge`, {
       method: 'PUT',
       token,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ merge_method: 'squash', commit_title: `${title} (#${number})` }),
+      body: JSON.stringify({ merge_method: 'squash', commit_title: `${title} (#${number})`, ...(headSha ? { sha: headSha } : {}) }),
     });
     return res.sha;
   }
@@ -364,6 +373,26 @@ export class GitHubService {
       token: await this.repoToken(fullName),
     });
     return r.object.sha;
+  }
+
+  /** A commit's parents and the id of its content: two commits with the same tree have the same files. */
+  async commit(fullName: string, sha: string): Promise<{ tree: string; parents: string[] }> {
+    const c = await this.request<{ tree: { sha: string }; parents: Array<{ sha: string }> }>(`/repos/${fullName}/git/commits/${sha}`, {
+      token: await this.repoToken(fullName),
+    });
+    return { tree: c.tree.sha, parents: c.parents.map((p) => p.sha) };
+  }
+
+  /** What a pull request changes. GitHub lists at most 3000 files. */
+  async pullFiles(fullName: string, number: number): Promise<PullFile[]> {
+    const token = await this.repoToken(fullName);
+    const files: PullFile[] = [];
+    for (let page = 1; page <= 30; page++) {
+      const res = await this.request<PullFile[]>(`/repos/${fullName}/pulls/${number}/files?per_page=100&page=${page}`, { token });
+      files.push(...res);
+      if (res.length < 100) break;
+    }
+    return files;
   }
 
   /** The repo at a commit, as GitHub's zip (one top-level folder). Poof uploads it for the image build. */

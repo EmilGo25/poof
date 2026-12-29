@@ -21,13 +21,16 @@ export type RunState =
   | 'queued'
   | 'implementing'
   | 'awaiting_code_approval'
+  | 'in_qa'
   | 'merging'
   | 'merged'
   | 'no_changes'
   | 'rejected'
   | 'failed';
 
-const ACTIVE: RunState[] = ['queued', 'implementing', 'merging'];
+const INTERRUPTIBLE: RunState[] = ['queued', 'implementing'];
+/** The error of a run that was under way when the API stopped. Fixes with it start again (incidents). */
+export const INTERRUPTED = 'Interrupted: the Poof API restarted while this run was active.';
 const POLL_MS = 30_000;
 
 export interface StreamItem {
@@ -35,6 +38,12 @@ export interface StreamItem {
   seq: number;
   event: RunEvent;
 }
+
+const IN_QA = 'This fix is being released to QA; approve or reject it on the page of its error (Fixes)';
+
+/** The squash commit's title: the first line of the agent's summary. */
+export const mergeTitle = (run: { summary: string | null; prompt: string }): string =>
+  ((run.summary ?? run.prompt).split('\n').map((l) => l.replace(/^#+\s*/, '').trim()).find(Boolean) ?? 'Poof change').slice(0, 72);
 
 /**
  * The run orchestrator (D8): a state machine persisted in Postgres. Phase 1 covers
@@ -58,9 +67,14 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
   async onApplicationBootstrap(): Promise<void> {
     // Runs that were mid-flight when the API stopped can't be resumed in phase 1.
     const stale = await this.prisma.run.updateMany({
-      where: { state: { in: ACTIVE } },
-      data: { state: 'failed', error: 'Interrupted: the Poof API restarted while this run was active.' },
+      where: { state: { in: INTERRUPTIBLE } },
+      data: { state: 'failed', error: INTERRUPTED },
     });
+    // The merge may have gone through: back to the gate, where the poll below finds out from GitHub.
+    for (const { id } of await this.prisma.run.findMany({ where: { state: 'merging' }, select: { id: true } })) {
+      await this.prisma.approval.create({ data: { runId: id, gate: 'code' } });
+      await this.transition(id, 'awaiting_code_approval');
+    }
     if (stale.count) this.log.warn(`marked ${stale.count} interrupted run(s) as failed`);
     this.poller = setInterval(() => void this.pollPullRequests(), POLL_MS);
   }
@@ -135,6 +149,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
 
   async approve(id: string) {
     const run = await this.get(id);
+    if (run.state === 'in_qa') throw new ConflictException(IN_QA);
     if (run.state !== 'awaiting_code_approval' || !run.prNumber) {
       throw new ConflictException(`Run is ${run.state}; only runs awaiting code approval can be approved`);
     }
@@ -142,8 +157,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
     await this.transition(id, 'merging');
     await this.emit(id, { type: 'status', step: 'merging', detail: `squash-merging PR #${run.prNumber}` });
     try {
-      const firstLine = (run.summary ?? run.prompt).split('\n').map((l) => l.replace(/^#+\s*/, '').trim()).find(Boolean) ?? 'Poof change';
-      const sha = await this.github.mergePull(run.project.repoPath, run.prNumber, firstLine.slice(0, 72));
+      const sha = await this.github.mergePull(run.project.repoPath, run.prNumber, mergeTitle(run));
       await this.github.deleteBranch(run.project.repoPath, run.branch).catch(() => undefined);
       await this.prisma.run.update({ where: { id }, data: { state: 'merged', mergedSha: sha, mergedAt: new Date() } });
       await this.emit(id, { type: 'status', step: 'merged', detail: sha });
@@ -160,6 +174,7 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
 
   async reject(id: string) {
     const run = await this.get(id);
+    if (run.state === 'in_qa') throw new ConflictException(IN_QA);
     if (run.state === 'awaiting_code_approval' && run.prNumber) {
       await this.decide(id, 'rejected');
       await this.github.closePull(run.project.repoPath, run.prNumber);
@@ -172,6 +187,41 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
     await this.transition(id, 'rejected');
     await this.emit(id, { type: 'status', step: 'rejected' });
     return this.get(id);
+  }
+
+  /** Deletes a run's branch, which also closes its PR. A branch that doesn't exist is fine. */
+  dropBranch(repo: string, branch: string): Promise<void> {
+    return this.github.deleteBranch(repo, branch);
+  }
+
+  // ---------- fixes on their way through QA (D44) ----------
+  // While a run is `in_qa`, its `fix` run in src/publish owns the PR; these hand it back.
+
+  /** Shown with the review while a fix has to keep the separate merge and promote approvals. */
+  async setHold(run: { id: string; data: Prisma.JsonValue }, reason: string): Promise<void> {
+    if ((run.data as { hold?: string } | null)?.hold === reason) return;
+    await this.prisma.run.update({ where: { id: run.id }, data: { data: { hold: reason } } });
+  }
+
+  /** The fix can't go on by itself: the owner reviews the PR, and its release follows separately. */
+  async backToReview(id: string, reason: string): Promise<void> {
+    const { count } = await this.prisma.run.updateMany({
+      where: { id, state: 'in_qa' },
+      data: { state: 'awaiting_code_approval', data: { hold: reason } },
+    });
+    if (count) await this.emit(id, { type: 'status', step: 'review', detail: reason });
+  }
+
+  async settleMerged(id: string, sha: string | null, detail: string): Promise<void> {
+    await this.decide(id, 'approved');
+    await this.prisma.run.update({ where: { id }, data: { state: 'merged', mergedSha: sha, mergedAt: new Date() } });
+    await this.emit(id, { type: 'status', step: 'merged', detail });
+  }
+
+  async settleRejected(id: string, detail?: string): Promise<void> {
+    await this.decide(id, 'rejected');
+    await this.transition(id, 'rejected');
+    await this.emit(id, { type: 'status', step: 'rejected', ...(detail ? { detail } : {}) });
   }
 
   // ---------- internals ----------
@@ -251,22 +301,23 @@ export class RunsService implements OnApplicationBootstrap, OnModuleDestroy {
   /** Keeps PR-backed runs in sync with GitHub (no webhooks on localhost, D2′). */
   async pollPullRequests(): Promise<void> {
     const runs = await this.prisma.run.findMany({
-      where: { state: 'awaiting_code_approval', prNumber: { not: null } },
-      include: { project: { select: { repoPath: true } } },
+      where: { state: { in: ['awaiting_code_approval', 'in_qa'] }, prNumber: { not: null } },
+      include: {
+        project: { select: { repoPath: true } },
+        fixReleases: { orderBy: { createdAt: 'desc' }, take: 1, select: { state: true } },
+      },
     });
     for (const run of runs) {
       try {
         const pr = await this.github.getPull(run.project.repoPath, run.prNumber!);
-        if (pr.merged) {
-          await this.decide(run.id, 'approved');
-          await this.prisma.run.update({ where: { id: run.id }, data: { state: 'merged', mergedSha: pr.merge_commit_sha, mergedAt: new Date() } });
-          await this.emit(run.id, { type: 'status', step: 'merged', detail: 'merged on GitHub' });
+        // A fix run that is still going notices this itself, at its review.
+        const owned = run.state === 'in_qa' && run.fixReleases[0]?.state !== 'failed';
+        if (pr.merged && !owned) {
+          await this.settleMerged(run.id, pr.merge_commit_sha, 'merged on GitHub');
           continue;
         }
-        if (pr.state === 'closed') {
-          await this.decide(run.id, 'rejected');
-          await this.transition(run.id, 'rejected');
-          await this.emit(run.id, { type: 'status', step: 'rejected', detail: 'PR closed on GitHub' });
+        if (pr.state === 'closed' && !owned) {
+          await this.settleRejected(run.id, 'PR closed on GitHub');
           continue;
         }
         const checks = await this.github.checksState(run.project.repoPath, pr.head.sha);

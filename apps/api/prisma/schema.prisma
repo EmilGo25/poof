@@ -48,6 +48,8 @@ model Project {
   prodUrl        String?
   /// Commit live on prod; a newer commit on the default branch starts a release run.
   releasedSha    String?
+  /// The last Apply took away QA's access to the keys it shared with prod (D44).
+  qaSecretsIsolated Boolean    @default(false)
   releases       Release[]
   secrets        ProjectSecret[]
   incidents      Incident[]
@@ -81,12 +83,13 @@ model Environment {
 
 /// A factory run (§4.1). Phase 1 states:
 /// queued → implementing → awaiting_code_approval → merging → merged
+/// A fix that goes to QA before its review (D44) is `in_qa` while its `fix` run has it.
 /// terminal alternatives: no_changes | rejected | failed
 model Run {
   id          String     @id @default(uuid())
   projectId   String
   project     Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  /// change (factory run) | publish | release | rollback (D37: their steps are RunStage rows)
+  /// change (factory run) | publish | release | rollback | unpublish | fix (D37: their steps are RunStage rows)
   kind        String     @default("change")
   /// shell | chat | widget | publish | incident
   origin      String     @default("shell")
@@ -117,12 +120,17 @@ model Run {
   /// The production error this run tries to fix (D40): one run per attempt.
   incidentId  String?
   incident    Incident?  @relation(fields: [incidentId], references: [id], onDelete: SetNull)
+  /// kind `fix` (D44): the change run whose PR this run takes to QA and, once approved, to prod.
+  fixRunId    String?
+  fixRun      Run?       @relation("FixReleases", fields: [fixRunId], references: [id], onDelete: Cascade)
+  fixReleases Run[]      @relation("FixReleases")
   /// Values passed between publish stages (commit, image tag, spec, …). Never secrets.
   data        Json?
 
   @@index([projectId, createdAt])
   @@index([state])
   @@index([incidentId])
+  @@index([fixRunId])
   @@map("runs")
 }
 

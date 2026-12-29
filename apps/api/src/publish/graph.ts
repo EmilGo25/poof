@@ -7,9 +7,9 @@
  * preview, approval and apply), and gates wait for the owner.
  */
 
-export type RunKind = 'publish' | 'release' | 'rollback' | 'unpublish';
+export type RunKind = 'publish' | 'release' | 'rollback' | 'unpublish' | 'fix';
 /** Every run kind Publish owns (factory runs are the other kind of run). */
-export const PUBLISH_KINDS: RunKind[] = ['publish', 'release', 'rollback', 'unpublish'];
+export const PUBLISH_KINDS: RunKind[] = ['publish', 'release', 'rollback', 'unpublish', 'fix'];
 export type StageStatus =
   'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'skipped';
 export type StageKey =
@@ -26,6 +26,7 @@ export type StageKey =
   | 'release_qa'
   | 'test_qa'
   | 'promote'
+  | 'review'
   | 'release_prod'
   | 'verify_prod'
   | 'destroy'
@@ -66,6 +67,8 @@ export const STAGES: Record<StageKey, StageDef> = {
   release_qa: { key: 'release_qa', label: 'Release QA', kind: 'job' },
   test_qa: { key: 'test_qa', label: 'Test QA', kind: 'check' },
   promote: { key: 'promote', label: 'Promote', kind: 'gate' },
+  // fix: the only gate, for the code and for prod
+  review: { key: 'review', label: 'Review', kind: 'gate' },
   release_prod: { key: 'release_prod', label: 'Release prod', kind: 'job' },
   verify_prod: { key: 'verify_prod', label: 'Verify prod', kind: 'check' },
   // unpublish
@@ -105,6 +108,9 @@ export function stagesFor(kind: RunKind, env?: 'qa' | 'prod'): StageKey[] {
       return env === 'qa'
         ? ['release_qa', 'test_qa']
         : ['release_prod', 'verify_prod'];
+    // The PR is released to QA before it's merged; prod gets the package that ran there (D44).
+    case 'fix':
+      return ['build', 'release_qa', 'test_qa', 'review', 'merge', 'release_prod', 'verify_prod'];
     // Deleting the stack first removes CloudFront, so traffic (and the site check) stops before
     // the final backup; only then is the data on the host removed.
     case 'unpublish':
@@ -123,6 +129,10 @@ export function currentStage<
   return next ?? null;
 }
 
+/** Gates that end the run when the owner says no. (The secrets gate only waits.) */
+export const isGate = (key: string): boolean =>
+  key === 'approval' || key === 'promote' || key === 'review';
+
 /** Pure: the run's state, derived from its stages. */
 export function runState(
   stages: Array<{ key: string; status: string; position: number }>,
@@ -130,6 +140,7 @@ export function runState(
   | 'running'
   | 'awaiting_approval'
   | 'awaiting_promotion'
+  | 'awaiting_review'
   | 'waiting'
   | 'live'
   | 'failed'
@@ -137,12 +148,11 @@ export function runState(
   const cur = currentStage(stages);
   if (!cur) return 'live';
   if (cur.status === 'failed')
-    return cur.key === 'approval' || cur.key === 'promote'
-      ? 'rejected'
-      : 'failed';
+    return isGate(cur.key) ? 'rejected' : 'failed';
   if (cur.status === 'waiting') {
     if (cur.key === 'approval') return 'awaiting_approval';
     if (cur.key === 'promote') return 'awaiting_promotion';
+    if (cur.key === 'review') return 'awaiting_review';
     return 'waiting';
   }
   return 'running';
@@ -152,5 +162,6 @@ export const ACTIVE_PUBLISH_STATES = [
   'running',
   'awaiting_approval',
   'awaiting_promotion',
+  'awaiting_review',
   'waiting',
 ] as const;

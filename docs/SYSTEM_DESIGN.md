@@ -60,6 +60,7 @@ Poof is a **personal gateway and software factory for private AI projects**.
 | D41 | **Optional QA-only secret values for published projects** (extends D20): every secret name has a second Secrets Manager secret for QA; until the owner sets it, QA uses the shared value | Self-healing (D40) will run fixes on QA before the review, and unreviewed code must not hold prod keys. A fix may skip the pre-QA review only when all of the app's QA values are set. |
 | D42 | **Clips of errors are replays, not visitor sessions** (§4.7): during a fix run the worker replays the error in headless Chromium on the old code and on the fix, and records both; a screenshot if recording fails, or the reason if there is nothing to show | Poof learns of an error from logs, after the fact. Recording visitors would need masking, consent and a script in every app. A replay has no visitor data and also shows the fix working. |
 | D43 | **Published apps run on AWS Lambda by default, and on the projects host when they need it** (§4.6, extends D37): `runtime: lambda \| ec2` in the `deploy:` spec. Lambda Web Functions run the app's ordinary Node.js server and scale to zero. The same Dockerfile and build job make the package. Each environment has its own function and its own role within a permissions boundary. Specs without `runtime` stay on `ec2`, and an app moves one address at a time | The owner doesn't use every app every day, and some days uses none, but the host costs the same either way. Web Functions rather than ordinary Lambda functions: no rewrite, many requests per copy, and no payload limit on form-filler's PDF uploads that API Gateway or a function URL would add. They are Node.js only, so apps in other languages, with Postgres or with files to keep stay on the host. The host's cost ends only when the last app leaves it |
+| D44 | **A fix goes to QA from its PR, and one approval merges it and ships the same build** (§4.7, part 3 of D40): only when the unreviewed code can't reach a key prod uses and the PR touches no protected file. Otherwise the fix keeps two approvals, and the page says why. For apps on Lambda, QA's role loses access to the shared keys once QA has a value for each | Prod gets exactly what was tried on QA: the build comes from GitHub's test merge, and it is promoted only if the merged commit has the same content. An approval ships only the fix, so a default branch with other unreleased changes means two approvals. On Lambda an app runs with its role's credentials, so D41's separate values weren't enough there. |
 | D22 | **AWS region `eu-north-1`**, profile `poof` (new AWS experience project, FREE plan, $100 credits; Bedrock, AgentCore, ECR, S3, CodeBuild, CloudFormation, Secrets Manager, KMS and CloudWatch are all on the free-plan list) | All AWS resources go there. Other regions are blocked by an organization policy. Bedrock Claude via `eu.*` inference profiles. |
 
 ## 2. Prior art: what we borrow
@@ -388,7 +389,7 @@ Engineering deep dives (engine, proposal, spec, apply, build, release, secrets, 
 
 ### 4.7 Self-healing: from a production error to a reviewed fix (D40)
 
-**Status: parts 1 and 2 of 5 are built** (see the order of work below): detection, incidents, the Fixes page with "Fix this", and the test proof. Until parts 3 and 4 exist, a fix keeps the code gate and the promote gate, and the owner marks an error as resolved. Covers published projects. Poof's own failures stay with the alarms and reboots in D36, because a broken API can't fix itself.
+**Status: parts 1 to 3 of 5 are built** (see the order of work below): detection, incidents, the Fixes page with "Fix this", the test proof, and QA before a single review. Until part 4 exists, the owner marks an error as resolved. Covers published projects. Poof's own failures stay with the alarms and reboots in D36, because a broken API can't fix itself.
 
 The flow lives in an `incidents` module in Poof's API. It needs the same database, GitHub access, agent connections and run state as the factory, and the heavy work already runs in the worker.
 
@@ -399,7 +400,7 @@ The flow lives in an `incidents` module in Poof's API. It needs the same databas
 | 3. Prove | The agent adds a test for the bug. The worker checks that it fails on the old code and passes on the fix. A run whose checks fail stops and notifies the owner; it doesn't reach QA |
 | 4. QA | Poof builds the PR branch and releases it to QA without merging, then runs the QA checks and the project's e2e tests where they exist |
 | 5. Review | The only gate: root cause, diff, test results before and after, and the QA link |
-| 6. Ship | Approve merges the PR and promotes the image that ran in QA. Reject closes the PR and restores the previous QA release. If the default branch moved, Poof rebuilds and retests before approval is possible |
+| 6. Ship | Approve merges the PR and promotes the image that ran in QA. Reject closes the PR and restores the previous QA release. If the default branch moved, the approval doesn't count: the fix is built and tested again once that change is on prod |
 | 7. Watch | The incident is resolved after a quiet period in prod. If the health check fails or the error returns, Poof rolls prod back and reopens it |
 
 **Detection, as built** (`apps/api/src/incidents`):
@@ -424,9 +425,23 @@ The flow lives in an `incidents` module in Poof's API. It needs the same databas
 * The browser can only reach the app itself. The app runs without credentials, databases or outside services, so apps that can't start that way have no clip.
 * No clip never fails a run; the page gives the reason. Clips (at most 3 MB each) are in Postgres (`run_clips`), are only served to the signed-in owner, and aren't added to the PR.
 
+**QA and the single review, as built (D44)** (run kind `fix` in `apps/api/src/publish`, rules in `fix-policy.ts`):
+* Every minute Poof checks each fix PR that waits for the owner. It takes the PR to QA when all of these hold; otherwise the incident page shows what is missing, and the owner can use the two approvals (merge, then promote):
+  * the fix is proven, and the PR has no commits after the tested one;
+  * every secret of the app has a QA value (D41), and on Lambda a stack without QA's access to the shared keys has been applied;
+  * no protected file is touched;
+  * the default branch is what runs on prod, no other release is in progress, and there is no conflict.
+* The stages are Build, Release QA, Test QA, Review, Merge, Release prod, Verify prod. They are rows like those of every Publish run, so an API restart doesn't interrupt them.
+* It builds GitHub's test merge of the PR. After the approval it checks again that neither side moved, merges only the tested commit, and compares the content of the merged commit with the build. If they differ, prod isn't touched and an ordinary release run takes over.
+* Rejecting closes the PR and releases the previous version to QA again. So does a commit pushed to the PR, or a default branch that moved.
+* Merging the PR on GitHub approves the code, not prod: an ordinary release run asks for the promotion.
+* Test QA is the check every release gets: the health path and the home page answer. A project's e2e tests don't run against QA yet.
+* An API restart still cuts off the agent part of a fix. That attempt fails and a new one starts by itself, unless two in a row were cut off.
+* On Lambda, QA's access to the shared keys ends with the app's next release after the owner has set the last QA value. That release shows the diff and asks for approval once.
+
 **Limits.** One active fix per project, two attempts per incident, a daily budget and an off switch per project. Outages and missing secrets notify the owner instead of starting a fix. An incident outlives its runs, so a run interrupted by an API restart can be retried.
 
-**Protected files.** A fix that touches the `deploy:` spec, the Dockerfile, database migrations, CI workflows or existing tests waits for the owner before QA. Rolling back an app doesn't undo a migration.
+**Protected files.** A fix that touches `poof.yaml`, the Dockerfile, database migrations or CI workflows, or removes lines from an existing test, waits for the owner before QA. Adding to a test file is fine. Rolling back an app doesn't undo a migration.
 
 **Before fixes start without a click.** App visitors can write text that ends up in logs, so it can reach the agent:
 * the worker's egress is restricted to the services it needs, and log content is marked as untrusted data;
@@ -440,7 +455,7 @@ Until both are in place, the owner starts each fix with a "Fix this" button.
 * **Actions:** approve, reject, retry, ignore this error, and pause self-healing for a project.
 * The history lives in Postgres. The incident keeps its own short log excerpt, because CloudWatch deletes logs after 30 days.
 
-**Order of work:** (1) detection, incidents and the Fixes page with "Fix this" (built); (2) the test proof in the worker (built); (3) QA from the PR branch and the single approval; (4) watching prod and automatic rollback; (5) the two safeguards above, then automatic starts.
+**Order of work:** (1) detection, incidents and the Fixes page with "Fix this" (built); (2) the test proof in the worker (built); (3) QA from the PR branch and the single approval (built); (4) watching prod and automatic rollback; (5) the two safeguards above, then automatic starts.
 
 **Not covered:** bugs that log nothing, such as a wrong result with a 200 response. Those need e2e tests or a report from a user.
 
@@ -521,6 +536,7 @@ incidents(id, project_id, env, source, error_type, fingerprint, message, excerpt
           first_seen, last_seen, live_sha, resolved_at)          -- D40
 log_cursors(name, read_to)                                       -- D40: how far the logs were read
 runs += incident_id, merged_at                                   -- D40: one run per attempt
+runs += fix_run_id; projects += qa_secrets_isolated               -- D44
 ```
 
 ## 8. Cross-cutting concerns

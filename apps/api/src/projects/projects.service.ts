@@ -8,7 +8,7 @@ import { ACTIVE_PUBLISH_STATES } from '../publish/graph.js';
 import { isPortOpen } from './port-probe.js';
 
 /** Run states that mean work is under way or waiting on the owner: factory runs, then Publish runs. */
-const IN_PROGRESS = ['queued', 'implementing', 'awaiting_code_approval', 'merging', ...ACTIVE_PUBLISH_STATES];
+const IN_PROGRESS = ['queued', 'implementing', 'awaiting_code_approval', 'in_qa', 'merging', ...ACTIVE_PUBLISH_STATES];
 
 export interface RegisterProjectInput {
   repoFullName: string;

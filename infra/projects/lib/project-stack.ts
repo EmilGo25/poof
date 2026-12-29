@@ -41,6 +41,8 @@ export interface ProjectStackProps extends StackProps {
    * app moves to another runtime: an address moves only once the app is released there (D43).
    */
   serving?: Record<DeployEnv, DeployRuntime>;
+  /** QA has a value of its own for every secret, so its role can't read the ones prod uses (D44). */
+  qaOwnSecrets?: boolean;
 }
 
 /** SSM standard parameters hold 4 KB. */
@@ -212,7 +214,7 @@ export class ProjectStack extends Stack {
   }
 
   /** One environment's Web Function, with its role and logs. */
-  private webFunction(env: DeployEnv, { stage, project, spec }: ProjectStackProps, secrets: string) {
+  private webFunction(env: DeployEnv, { stage, project, spec, qaOwnSecrets }: ProjectStackProps, secrets: string) {
     const Env = env === 'qa' ? 'Qa' : 'Prod';
     const name = lambdaFunctionName(stage, project, env);
     const arn = (service: string, resource: string) => `arn:aws:${service}:${this.region}:${this.account}:${resource}`;
@@ -228,7 +230,8 @@ export class ProjectStack extends Stack {
     );
 
     // The app's code holds this role's credentials, so the role reads this app's secrets and
-    // nothing else, and prod can't read QA's. The boundary caps it whatever is written here.
+    // nothing else, and prod can't read QA's. QA reads the shared ones only while some have no
+    // QA value: fixes run on QA before anyone has reviewed them (D44). The boundary caps it whatever is written here.
     const role = new iam.Role(this, `${Env}Role`, {
       roleName: lambdaRoleName(stage, project, env),
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
@@ -241,7 +244,7 @@ export class ProjectStack extends Stack {
         resources: [group, `${group}.local`].map((g) => arn('logs', `log-group:${g}:*`)),
       }),
     );
-    const names = secretNames(spec).flatMap((n) => (env === 'qa' ? [n, `qa/${n}`] : [n]));
+    const names = secretNames(spec).flatMap((n) => (env === 'prod' ? [n] : qaOwnSecrets ? [`qa/${n}`] : [n, `qa/${n}`]));
     if (names.length) {
       role.addToPolicy(
         new iam.PolicyStatement({

@@ -15,6 +15,7 @@ import { applyHttpSecurity } from '../src/http-security.js';
 import { IncidentsService } from '../src/incidents/incidents.service.js';
 import { PROJECT_LOGS, type ProjectLogEvent } from '../src/incidents/log-source.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
+import { RunsService } from '../src/runs/runs.service.js';
 import { WORKER_CLIENT } from '../src/runs/worker.client.js';
 
 process.env.DATABASE_URL = 'postgresql://poof:poof@localhost:5433/poof_test';
@@ -65,7 +66,7 @@ const fakeGitHub = {
   repoScopedToken: vi.fn(async () => 'ghs_scoped'),
   botAuthor: vi.fn(async () => ({ name: 'bot', email: 'bot@example.invalid' })),
   mergePull: vi.fn(async () => MERGED),
-  deleteBranch: vi.fn(async () => undefined),
+  deleteBranch: vi.fn(async (_repo: string, _branch: string) => undefined),
 };
 
 describe('Incidents (e2e)', () => {
@@ -221,6 +222,41 @@ describe('Incidents (e2e)', () => {
     write('shop/prod/app', start + 30 * MIN, 'TypeError: no total for order 5');
     await scan(start + 31 * MIN);
     expect((await get(`/incidents/${id}`)).body).toMatchObject({ phase: 'returned', count: 5 });
+  });
+
+  it('starts a fix again that an API restart cut off, once, and drops the old branch', async () => {
+    const other = (await list()).find((i) => i.errorType === 'ContainerExited')!;
+    const cut = (branch: string) =>
+      prisma.run.create({ data: { projectId, incidentId: other.id, origin: 'incident', prompt: 'x', branch, state: 'implementing' } });
+    const service = app.get(IncidentsService);
+    const boot = () => app.get(RunsService).onApplicationBootstrap();
+    await prisma.run.updateMany({ where: { incidentId: { not: other.id } }, data: { state: 'failed' } });
+
+    outcome = 'pr_opened';
+    await cut('poof/old');
+    await boot();
+    await service.restartInterrupted();
+    const again = await until(other.id, 'review');
+    expect(again.attempts).toHaveLength(2);
+    fakeGitHub.deleteBranch.mockClear();
+    await service.restartInterrupted();
+    expect(fakeGitHub.deleteBranch).toHaveBeenCalledExactlyOnceWith('owner/shop', 'poof/old');
+    expect((await get(`/incidents/${other.id}`)).body.attempts).toHaveLength(2);
+
+    // Cut off twice in a row: something is wrong, so the owner decides.
+    await prisma.run.updateMany({ where: { incidentId: other.id }, data: { state: 'implementing' } });
+    await boot();
+    await service.restartInterrupted();
+    expect((await get(`/incidents/${other.id}`)).body).toMatchObject({ phase: 'fix_failed', attemptCount: 2 });
+  });
+
+  it('asks again after a restart in the middle of a merge', async () => {
+    const run = await prisma.run.create({ data: { projectId, prompt: 'x', branch: 'b', state: 'merging', prNumber: 3 } });
+    await app.get(RunsService).onApplicationBootstrap();
+    expect(await prisma.run.findUniqueOrThrow({ where: { id: run.id }, include: { approvals: true } })).toMatchObject({
+      state: 'awaiting_code_approval',
+      approvals: [{ status: 'pending' }],
+    });
   });
 
   it('requires the owner', async () => {

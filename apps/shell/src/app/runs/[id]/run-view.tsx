@@ -219,6 +219,11 @@ function RunDetail({ id }: { id: string }) {
         </Card>
       )}
 
+      {run.state === "in_qa" && run.incidentId && (
+        <Link href={`/fixes/${run.incidentId}`} className={buttonVariants({ size: "sm" })}>
+          Follow it to QA and review it there
+        </Link>
+      )}
       {run.state === "failed" && run.error && (
         <p className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm whitespace-pre-wrap text-destructive">{run.error}</p>
       )}

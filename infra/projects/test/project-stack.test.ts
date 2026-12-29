@@ -7,9 +7,9 @@ import { QA_SECRET_UNSET } from '../lib/names.js';
 import { ProjectStack, type ProjectStackProps } from '../lib/project-stack.js';
 
 const env = { account: '111111111111', region: 'eu-north-1' };
-const synth = (spec: unknown, project = 'form-filler', serving?: ProjectStackProps['serving']) =>
+const synth = (spec: unknown, project = 'form-filler', serving?: ProjectStackProps['serving'], qaOwnSecrets?: boolean) =>
   Template.fromStack(
-    new ProjectStack(new App(), 'Test', { stage: 'dev', project, spec: deploySchema.parse(spec), serving, env }),
+    new ProjectStack(new App(), 'Test', { stage: 'dev', project, spec: deploySchema.parse(spec), serving, qaOwnSecrets, env }),
   );
 
 const webOnly = { services: [{ name: 'web', port: 3000, health: '/api/health', secrets: ['ANTHROPIC_API_KEY'] }] };
@@ -219,6 +219,15 @@ describe('ProjectStack: on Lambda (D43)', () => {
     expect(qa.Resource).toEqual([`${base}/ANTHROPIC_API_KEY-??????`, `${base}/qa/ANTHROPIC_API_KEY-??????`]);
     expect(prod.Resource).toBe(`${base}/ANTHROPIC_API_KEY-??????`);
     expect(JSON.stringify(json)).not.toMatch(/"Action":"\*"|"Resource":"\*"/);
+  });
+
+  it("takes away QA's access to the keys prod uses once QA has its own, and changes nothing else", () => {
+    const own = synth(onLambda, 'form-filler', undefined, true).toJSON().Resources;
+    const before = t.toJSON().Resources;
+    const changed = Object.keys(before).filter((k) => JSON.stringify(before[k]) !== JSON.stringify(own[k]));
+    expect(changed).toHaveLength(1);
+    const read = own[changed[0]].Properties.PolicyDocument.Statement.find((x: any) => x.Action === 'secretsmanager:GetSecretValue');
+    expect(read.Resource).toBe('arn:aws:secretsmanager:eu-north-1:111111111111:secret:poof-projects/dev/form-filler/qa/ANTHROPIC_API_KEY-??????');
   });
 
   it('keeps logs for 30 days', () => {
