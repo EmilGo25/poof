@@ -62,6 +62,8 @@ export interface Project {
   hasManifest: boolean;
   manifestErrors: string[];
   publish: { state: PublishState; qaUrl: string | null; prodUrl: string | null };
+  /** Removable from Poof when nothing is in AWS (deployed: false) and no run is in progress. */
+  removable: { deployed: boolean; possible: boolean; reason: string | null };
   environments: ProjectEnv[];
 }
 
