@@ -428,5 +428,6 @@ erDiagram
 |---|---|---|
 | 2026-12-26 | Preview: `poof.yaml` parsed as JSON. GitHub returns raw file reads with the `application/vnd.github.raw+json` media type | raw responses are kept as text, with a unit test (`isJsonBody`) |
 | 2026-12-26 | After the failure, the main button stayed "Publish to AWS", and each click opened another proposal PR | after a failed run the page offers Retry first; "Start over" is secondary and asks to confirm |
+| 2026-12-29 | Preview: `poof.yaml is invalid: name: … received undefined`. The repo had no poof.yaml, so the agent created one with only `deploy:`, and Preview checked it against the full manifest schema, which requires `name` | Preview reads only the `deploy:` section (`parseDeploySection`); the e2e fixture is now a deploy-only file |
 
 The pilot continues; this table grows with it.

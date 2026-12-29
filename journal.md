@@ -348,3 +348,8 @@ Implementation decisions made while building phase 0:
 ### Publish pilot, first failure: poof.yaml read as JSON (2026-12-26)
 - The form-filler pilot's proposal step passed (PR #1 opened), then Preview failed: `Unexpected token 'd', "deploy: "... is not valid JSON`.
 - GitHub returns a raw file read (`Accept: application/vnd.github.raw+json`) with that same media type, and the API's HTTP helper parsed any response whose type contained `json`. Raw reads are now kept as text, with a unit test. The e2e fake returned plain text, which is why the tests didn't catch it.
+
+### Publish pilot, second failure: deploy-only poof.yaml rejected (2026-12-29)
+- The pilot's second run opened proposal PR #4, then Preview failed: `poof.yaml is invalid: name: Invalid input: expected string, received undefined`.
+- form-filler had no poof.yaml, so the agent created one with only a `deploy:` section, as the prompt asks. Preview validated it against the full manifest schema, where `name` is required. Publish never uses `name`: the uploaded spec takes the project's slug.
+- Preview now reads only the `deploy:` section (`parseDeploySection` in `@poof/manifest`), with unit tests. The e2e fixture is now a deploy-only file, so the tests cover what the agent actually writes.

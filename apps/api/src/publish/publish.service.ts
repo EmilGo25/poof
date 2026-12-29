@@ -10,7 +10,7 @@ import {
 } from '@nestjs/common';
 import { createSseParser, type WorkerInvocation } from '@poof/events';
 import {
-  parseManifest,
+  parseDeploySection,
   secretNames,
   type DeploySpec,
   type PoofManifest,
@@ -1019,12 +1019,11 @@ export class PublishService implements OnApplicationBootstrap, OnModuleDestroy {
     );
     if (text === null)
       return { error: `poof.yaml not found at ${ref.slice(0, 12)}` };
-    const parsed = parseManifest(text);
+    // Only deploy: matters here; a poof.yaml the proposal created may have nothing else.
+    const parsed = parseDeploySection(text);
     if (!parsed.ok)
       return { error: `poof.yaml is invalid: ${parsed.errors.join('; ')}` };
-    if (!parsed.manifest.deploy)
-      return { error: 'poof.yaml has no deploy: section' };
-    return { deploy: parsed.manifest.deploy };
+    return { deploy: parsed.deploy };
   }
 
   /** The spec as the apply job reads it: the project's slug as its name (JSON is valid YAML). */

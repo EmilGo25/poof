@@ -1,6 +1,6 @@
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
-import { deploySchema } from './deploy.js';
+import { deploySchema, type DeploySpec } from './deploy.js';
 
 export * from './deploy.js';
 
@@ -107,6 +107,33 @@ export function parseManifest(text: string): ManifestResult {
   return {
     ok: false,
     errors: result.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`),
+  };
+}
+
+export type DeployResult = { ok: true; deploy: DeploySpec } | { ok: false; errors: string[] };
+
+/**
+ * Read only the `deploy:` section of a `poof.yaml` (D37). Publish needs nothing else, and the
+ * proposal agent may create a poof.yaml that has only this section, so the rest of the file
+ * (including `name`) is neither required nor checked here. Never throws.
+ */
+export function parseDeploySection(text: string): DeployResult {
+  let raw: unknown;
+  try {
+    raw = parseYaml(text);
+  } catch (e) {
+    return { ok: false, errors: [`invalid YAML: ${(e as Error).message}`] };
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, errors: ['(root): expected a mapping'] };
+  }
+  const section = (raw as Record<string, unknown>).deploy;
+  if (section === undefined || section === null) return { ok: false, errors: ['no deploy: section'] };
+  const result = deploySchema.safeParse(section);
+  if (result.success) return { ok: true, deploy: result.data };
+  return {
+    ok: false,
+    errors: result.error.issues.map((i) => `deploy.${i.path.join('.')}`.replace(/\.$/, '') + `: ${i.message}`),
   };
 }
 
