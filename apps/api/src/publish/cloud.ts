@@ -53,6 +53,9 @@ import { createHash, createHmac } from 'node:crypto';
 import { CONFIG, type PoofConfig } from '../config/config.js';
 import type { LambdaCloud, LambdaEndpoint } from './lambda-release.js';
 
+const withoutEmpty = (env: Record<string, string>) =>
+  Object.fromEntries(Object.entries(env).filter(([, v]) => v !== ''));
+
 export type JobStatus = 'running' | 'succeeded' | 'failed';
 
 /**
@@ -273,7 +276,9 @@ export class AwsProjectsCloud implements ProjectsCloud {
         serviceConfig: {
           executionRoleArn: role,
           timeoutSeconds: 60, // as CloudFront waits
-          environmentVariables: {
+          // Lambda rejects the whole request if any value is empty, as POOF_SECRETS is for an app
+          // without secrets. The startup shim treats a missing one the same.
+          environmentVariables: withoutEmpty({
             ...spec.services[0].env,
             POOF_ENV: env,
             POOF_PROJECT: project,
@@ -281,7 +286,7 @@ export class AwsProjectsCloud implements ProjectsCloud {
             // Names, not values: a revision's env vars are readable in plain text.
             POOF_SECRET_PREFIX: projectSecretPrefix(this.stage, project),
             POOF_SECRETS: secretNames(spec).join(','),
-          },
+          }),
           telemetryConfig: { loggingConfig: { logGroup: lambdaLogGroupName(this.stage, project, env) } },
         },
       }),
