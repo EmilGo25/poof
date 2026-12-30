@@ -464,3 +464,8 @@ Implementation decisions made while building phase 0:
 - Tested without AWS: form-filler's real image, packed (72 MB, 27 MB zipped) and run in AWS's Lambda Node.js 24 image with a read-only code folder, as a non-root user. It listened after about 0.2 s, and login, health and the signed-out checks behaved as in the container.
 - To verify on the first real release: CloudFormation creating a function right after its role, the exact permissions the new resource types need, and the start time on Lambda.
 - Not yet: the S3 bucket block, Lambda logs on the errors dashboard, clearing an app's old containers from the host after it moved, and pruning old packages.
+
+### Lambda releases for apps without secrets (2026-12-30)
+- The first Lambda release of aws-preparation failed at Release QA with an AWS validation error. Most likely cause, from the code and AWS's API model (the full live message wasn't available): `POOF_SECRETS` was sent empty because the app has no secrets, and Lambda requires at least one character in every env value.
+- Fixed: empty env values are left out of the revision request, including any from the app's `env:` in `poof.yaml`. If the image itself sets such a variable, the image's value then applies.
+- A test now checks the real request; the earlier release tests used a fake AWS.
